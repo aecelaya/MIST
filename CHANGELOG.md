@@ -3,6 +3,19 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
+## Unreleased
+
+### Fixes
+
+- The experimental `volumetric_sddl` and `vessel_sddl` losses dilated along
+  swapped X and Y axes. Results change only for data whose X and Y spacing
+  differ. Thanks to Chen-Yang Su (#133).
+
+### Docker
+
+- The Docker build retries the MIST install for up to 15 minutes while PyPI's
+  index catches up with a new release.
+
 ## 3.0.0 — 2026-11-22
 
 The first stable release of MIST 3.0. It contains everything in 3.0.0rc0 and
