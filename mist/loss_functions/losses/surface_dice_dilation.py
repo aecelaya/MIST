@@ -41,8 +41,7 @@ class SurfaceDilationLogic(nn.Module):
 
     Key Responsibilities:
     1. Calculating anisotropic kernels based on voxel spacing.
-    2. Handling coordinate mapping between spacing (W, H, D) and Tensors
-        (H, W, D).
+    2. Mapping spacing ``(sx, sy, sz)`` onto MIST's ``(B, C, X, Y, Z)`` tensors.
     3. Performing differentiable morphological operations.
 
     Attributes:
@@ -54,9 +53,8 @@ class SurfaceDilationLogic(nn.Module):
         tau_mm: The final resolved physical surface tolerance in mm. If
             initialized with "auto", this holds the calculated value.
         kxkykz: The pre-calculated kernel sizes for anisotropic dilation,
-            corresponding to dimensions (x, y, z). Note that during forward
-            pass, these are remapped to PyTorch's (Depth, Height, Width)
-            convention.
+            corresponding to dimensions (x, y, z), matching tensor dims
+            (2, 3, 4) in MIST's (B, C, X, Y, Z) layout.
     """
 
     def __init__(
@@ -147,24 +145,21 @@ class SurfaceDilationLogic(nn.Module):
     def _soft_dilation_xyz(self, x: torch.Tensor) -> torch.Tensor:
         """Apply anisotropic soft dilation using pre-calculated xyz kernels.
 
-        CRITICAL COORDINATE MAPPING:
-        - Input Tensor shape: (Batch, Class, Height, Width, Depth)
-        - Input Spacing order: (sx, sy, sz) -> (Width, Height, Depth)
-        - Kernel sizes (kxkykz) were calculated based on spacing (W, H, D).
-
-        PyTorch MaxPool3d kernel/padding argument order is (Depth, Height, Width).
-        Therefore, we must map our calculated kernels (kx, ky, kz) as follows:
-            - Dim 2 (Height) <- ky
-            - Dim 3 (Width)  <- kx
-            - Dim 4 (Depth)  <- kz
+        MIST's 5D tensors follow ``(B, C, X, Y, Z)`` axis order (see
+        ``sitk_io.array_from_image``, ``generic_loader._to_channels_first``,
+        and ``tta.transforms``), matching ``target_spacing`` / ``spacing_xyz``
+        order ``(sx, sy, sz)``:
+            - Dim 2 (X) <- kx
+            - Dim 3 (Y) <- ky
+            - Dim 4 (Z) <- kz
         """
         kx, ky, kz = self.kxkykz
 
         return F.max_pool3d(
             x,
-            kernel_size=(ky, kx, kz),
+            kernel_size=(kx, ky, kz),
             stride=1,
-            padding=(ky // 2, kx // 2, kz // 2),
+            padding=(kx // 2, ky // 2, kz // 2),
         )
 
     def forward(

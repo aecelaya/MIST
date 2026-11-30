@@ -205,6 +205,21 @@ class TestSurfaceDilationLogicForward:
         loss = logic(y_true_oh[:, 1:], y_pred_prob[:, 1:], exclude_background=True)
         assert torch.isclose(loss, torch.tensor(0.0), atol=1e-5)
 
+    def test_anisotropic_dilation_matches_xyz_tensor_axes(self):
+        """Dilation along tensor dims (2, 3, 4) matches spacing_xyz = (sx, sy, sz)."""
+        # MIST tensors are (B, C, X, Y, Z), matching target_spacing = (sx, sy, sz).
+        # With spacing (4, 1, 1) and tau=4 mm: kx=3 (radius 1), ky=9 (radius 4), kz=9.
+        logic = _make_logic(spacing=(4.0, 1.0, 1.0), tau_mm=4.0)
+        assert logic.kxkykz == (3, 9, 9)
+
+        impulse = torch.zeros(1, 1, 21, 21, 21)
+        impulse[0, 0, 10, 10, 10] = 1.0
+        dilated = logic._soft_dilation_xyz(impulse)[0, 0]
+
+        assert int(dilated[:, 10, 10].sum().item()) == 3
+        assert int(dilated[10, :, 10].sum().item()) == 9
+        assert int(dilated[10, 10, :].sum().item()) == 9
+
 
 # ---------------------------------------------------------------------------
 # VolumetricSDDL
