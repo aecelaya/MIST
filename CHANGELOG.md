@@ -3,7 +3,9 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
-## Unreleased
+## 3.0.1 — 2026-12-03
+
+A patch release that fixes the experimental surface Dice dilation losses.
 
 ### Fixes
 
