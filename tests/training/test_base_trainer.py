@@ -521,6 +521,33 @@ def test_setup_folds_with_dtms_and_valsplit(tmp_pipeline, mist_args, monkeypatch
     assert len(fold0["val_images"]) > 0
 
 
+def test_setup_folds_reads_paths_from_a_zarr_store(tmp_pipeline, mist_args, monkeypatch):
+    """With --zarr, fold paths name arrays in the store, DTMs included."""
+    pytest.importorskip("zarr")
+    from mist.utils import data_format
+
+    results, _ = tmp_pipeline
+    cfg = json.loads((Path(results) / "config.json").read_text())
+    cfg["training"]["loss"]["name"] = "gsl"
+    (Path(results) / "config.json").write_text(json.dumps(cfg))
+
+    store = str(Path(results).parent / "store.zarr")
+    data_format.create_zarr_store(store, data_format.zarr_record([8, 8, 8], "cli"))
+    for pid in ["p0", "p1", "p2", "p3"]:
+        arrays = {name: np.zeros((4, 4, 4, 1), np.float32) for name in data_format.ARRAYS}
+        data_format.write_zarr_case(store, pid, arrays, [8, 8, 8], {}, [1])
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    mist_args.numpy = None
+    mist_args.zarr = store
+    trainer = DummyTrainer(mist_args)
+    assert trainer.numpy_dir is None
+    fold0 = trainer.folds[0]
+    assert fold0["train_images"] == [f"{store}/p1/image", f"{store}/p3/image"]
+    assert fold0["train_dtms"] == [f"{store}/p1/dtm", f"{store}/p3/dtm"]
+    assert fold0["val_labels"] == [f"{store}/p0/label", f"{store}/p2/label"]
+
+
 def test_build_components_single_gpu(tmp_pipeline, mist_args, monkeypatch):
     """Test build_components with single GPU, no DDP."""
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)

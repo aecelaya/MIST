@@ -3,6 +3,29 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
+## Unreleased
+
+### Added
+
+- **Zarr stores for preprocessed data.** `mist_preprocess`, `mist_train`, and
+  `mist_run_all` take `--zarr STORE` as an alternative to `--numpy DIR`; pass
+  exactly one. A store holds one group per case with chunked, Blosc-compressed
+  `image`, `label`, and `dtm` arrays and the case's foreground locations, so
+  training reads only the chunks a patch overlaps. This is meant for network
+  filesystems such as NFS; on local disks NumPy files stay as fast or faster.
+  `STORE` can be a local path or a URL such as `s3://` or `gs://`. Install
+  with `pip install "mist-medical[zarr]"` (Zarr 3, Python 3.11 or newer). See
+  [Preprocessed data formats](docs/advanced_topics.md#preprocessed-data-formats).
+- `--zarr-chunks X Y Z` sets the chunk shape. It defaults to half the patch
+  size in `config.json` if one is set, otherwise 64 voxels per axis.
+  `--zarr-shards false` stores one file per chunk instead of one shard file per
+  array.
+- `mist_preprocess` records the format it wrote, and `mist_train` stops early
+  with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
+  NumPy data.
+- `examples/benchmark_data_formats.py` times the training data loader on both
+  formats.
+
 ## 3.0.1 — 2026-12-03
 
 A patch release that fixes the experimental surface Dice dilation losses.

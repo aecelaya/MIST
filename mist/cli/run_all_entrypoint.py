@@ -9,6 +9,9 @@ from mist.cli.analyze_entrypoint import analyze_entry
 from mist.cli.preprocess_entrypoint import preprocess_entry
 from mist.cli.train_entrypoint import train_entry
 
+# Boolean flags whose default is True, so False has to be passed explicitly.
+_TRUE_BY_DEFAULT = {"zarr_shards"}
+
 
 def _ns_to_argv(ns: argparse.Namespace, keys: list[str]) -> list[str]:
     """Convert a subset of Namespace fields into an argv list."""
@@ -23,6 +26,8 @@ def _ns_to_argv(ns: argparse.Namespace, keys: list[str]) -> list[str]:
         if isinstance(v, bool):
             if v:
                 argv.append(flag)
+            elif k in _TRUE_BY_DEFAULT:
+                argv.extend([flag, "false"])
         elif isinstance(v, (list, tuple)):
             if len(v) == 0:
                 continue
@@ -74,6 +79,9 @@ def run_all_entry(argv: list[str] | None = None) -> None:
     preprocess_keys = [
         "results",
         "numpy",
+        "zarr",
+        "zarr_chunks",
+        "zarr_shards",
         "num_workers_preprocess",
         "no_preprocess",
         "compute_dtms",
@@ -82,6 +90,7 @@ def run_all_entry(argv: list[str] | None = None) -> None:
     train_keys = [
         "results",
         "numpy",
+        "zarr",
         "model",
         "patch_size",
         "loss",

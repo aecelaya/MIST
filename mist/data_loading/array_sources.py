@@ -1,0 +1,76 @@
+"""Open preprocessed arrays from NumPy files or Zarr stores, behind one interface.
+
+The generic loader names each case's arrays by a path string. A path ending in
+``.npy`` is a NumPy file, memory-mapped read-only. A path ending in ``/image``,
+``/label`` or ``/dtm`` is an array in a Zarr store (``<store>/<id>/<array>``,
+see mist.utils.data_format), opened with Zarr. Both give an object that has
+``shape`` and ``dtype`` and returns a NumPy array when sliced, so patch
+extraction doesn't care which it gets.
+
+Zarr arrays are opened the first time a process reads them and kept open in
+that process, so each sample costs only the chunk reads, not a metadata read.
+The cache is tied to the process ID: a DataLoader worker started by fork never
+reuses arrays the parent opened, and a spawned worker starts with an empty
+cache, so both start methods open their own arrays.
+"""
+
+import os
+from typing import Any
+
+import numpy as np
+
+from mist.preprocessing import foreground_locations
+from mist.utils import data_format
+
+# Zarr arrays this process has opened, by path, and the process they belong to.
+_open_zarr_arrays: dict[str, Any] = {}
+_cache_pid: int | None = None
+
+
+def _open_zarr(path: str) -> Any:
+    global _cache_pid
+    if _cache_pid != os.getpid():
+        _open_zarr_arrays.clear()
+        _cache_pid = os.getpid()
+    array = _open_zarr_arrays.get(path)
+    if array is None:
+        zarr = data_format.require_zarr()
+        array = zarr.open_array(path, mode="r")
+        _open_zarr_arrays[path] = array
+    return array
+
+
+def open_array(path: str) -> Any:
+    """Open one preprocessed (D, H, W, C) array without reading it.
+
+    Returns:
+        A read-only memory map for a .npy file, or a Zarr array. Slicing
+        either reads only the part asked for.
+    """
+    if data_format.is_zarr_path(path):
+        return _open_zarr(path)
+    return np.load(path, mmap_mode="r")
+
+
+def read_all(array: Any) -> np.ndarray:
+    """Read a whole array opened by open_array into NumPy.
+
+    A memory map is returned as is, so its pages are read as they're used.
+    """
+    if isinstance(array, np.ndarray):
+        return array
+    return np.asarray(array[...])
+
+
+def load_foreground(
+    label_path: str, labels: list[int] | None
+) -> dict[int | None, np.ndarray] | None:
+    """Load the saved foreground locations for a case, or None if there are none."""
+    if labels is None:
+        return None
+    if data_format.is_zarr_path(label_path):
+        case = label_path.rsplit("/", 1)[0]
+        return foreground_locations.load_from_group(
+            f"{case}/{data_format.FOREGROUND_GROUP}", labels
+        )
+    return foreground_locations.load(foreground_locations.path_for(label_path), labels)

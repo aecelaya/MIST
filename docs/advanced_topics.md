@@ -1191,6 +1191,90 @@ initialization. The transfer summary printed at the start of training reports
 exactly what loaded. Check each checkpoint's license before use;
 nnFoundationCNN's weights are licensed under CC BY-SA 4.0.
 
+## Preprocessed data formats
+
+`mist_preprocess` saves preprocessed data in one of two formats, picked by
+the flag you pass. Pass `mist_train` the same flag.
+
+| | `--numpy DIR` | `--zarr STORE` |
+| --- | --- | --- |
+| Layout | One `.npy` file per case and array | One Zarr v3 store, one group per case |
+| Reads | Memory-mapped, positioned reads | Only the chunks a patch touches |
+| Compression | None | Blosc (zstd, level 3, byte shuffle) |
+| Location | Local or mounted folder | Local path, or URL such as `s3://`, `gs://` |
+| Install | Included | `pip install "mist-medical[zarr]"` (Python 3.11+) |
+
+NumPy files are the fastest on local disks. Zarr is meant for network
+filesystems such as NFS, where reading LiTS-sized volumes slowed training steps
+to seconds: a patch reads only the compressed chunks it overlaps, in a few large
+reads. On a local NVMe disk, expect Zarr to be no faster than NumPy, since
+decompressing costs a little CPU in each data loader worker.
+
+### Store layout
+
+```text
+STORE/
+  zarr.json                  root; its mist_data_format attribute records the format
+  <case id>/
+    image                    float32, (x, y, z, channels)
+    label                    uint8, (x, y, z, 1)
+    dtm                      float32, (x, y, z, classes), only with --compute-dtms
+    foreground/
+      <class>                uint16 (n, 3) voxel coordinates of each class
+      any                    any nonzero voxel, if no configured class is present
+```
+
+The foreground locations are the same ones `--numpy` saves in its `foreground`
+folder; with `--zarr` they live in each case's group, so the whole dataset is one
+store you can copy or put in a bucket. A case that fails to preprocess leaves no
+group behind.
+
+The root's `mist_data_format` attribute records the chunk shape, where it came
+from, whether arrays are sharded, the codec, and the Zarr version. NumPy data
+gets a small `mist_data_format.json` file. `mist_train` reads these and stops
+with an error when the flag doesn't match the data. NumPy data written before
+this record existed is still accepted.
+
+### Chunks and shards
+
+Each array is chunked along the spatial axes, with all channels in each chunk.
+By default the chunk is half the patch size along each axis (at least 16
+voxels), so a patch overlaps at most three chunks per axis. The patch size is
+usually planned at the start of training, after preprocessing; until then
+`config.json` says `"auto"`, and chunks default to `64 64 64`, half of a typical
+128-voxel patch. Set them yourself with `--zarr-chunks X Y Z`, for example after
+fixing the patch size with `mist_train --patch-size`. Chunks are clipped to each
+image's size.
+
+By default each array is stored as one shard: a single file holding all its
+chunks and an index, so a case is a handful of files and a patch read opens one
+file. `--zarr-shards false` stores one file per chunk instead, which is many
+small files. Which is faster depends on the filesystem; on NFS, opening fewer
+files usually is.
+
+### Data loader workers
+
+Each data loader worker opens the arrays it reads the first time it needs them
+and keeps them open, so a training step only reads chunks. Workers work the same
+whether they are started by fork (MIST's default) or spawn.
+
+### Comparing the formats on your system
+
+`examples/benchmark_data_formats.py` times the training data loader, built the
+same way `mist_train` builds it for fold 0, on both formats:
+
+```console
+mist_preprocess --results RESULTS --numpy /nfs/data/numpy
+mist_preprocess --results RESULTS --zarr /nfs/data/data.zarr
+python examples/benchmark_data_formats.py --results RESULTS \
+    --numpy /nfs/data/numpy --zarr /nfs/data/data.zarr --steps 200
+```
+
+It prints seconds per step for each, after some warmup steps. `RESULTS` needs a
+planned patch and batch size, so run `mist_train` once or set them in
+`config.json`. To compare whole training steps, train one fold with each flag
+and compare the epoch times in the progress bar.
+
 ## Docker
 
 The MIST package is also available as a Docker image. It installs cuDNN 9.15 or

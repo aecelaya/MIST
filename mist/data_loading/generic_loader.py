@@ -47,6 +47,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Sampler, default_collate
 
+from mist.data_loading import array_sources
 from mist.preprocessing import foreground_locations
 from mist.utils import hardware
 
@@ -171,8 +172,14 @@ def _shard_indices(num_examples: int, rank: int, world_size: int) -> list[int]:
     return list(range(rank, num_examples, world_size))
 
 
-def _load_case(path: str) -> np.ndarray:
-    """Memory-map one preprocessed .npy array (image, label, or DTM).
+def _load_case(path: str) -> Any:
+    """Open one preprocessed array (image, label, or DTM) without reading it.
+
+    A .npy file is memory-mapped; an array in a Zarr store (written by
+    mist_preprocess --zarr) is opened with Zarr, once per worker process, and
+    slicing it reads only the chunks the slice touches. See
+    mist.data_loading.array_sources. The rest of this docstring explains the
+    NumPy case.
 
     ``mmap_mode="r"`` avoids reading the whole file into a fresh in-memory
     array on every call -- the OS page cache handles caching transparently
@@ -201,7 +208,7 @@ def _load_case(path: str) -> np.ndarray:
     before wrapping in a `torch.Tensor` -- so a read-only memmap view never
     hits an in-place write anywhere in this pipeline.
     """
-    return np.load(path, mmap_mode="r")
+    return array_sources.open_array(path)
 
 
 def _random_anchor(
@@ -314,13 +321,17 @@ def _read_inside(
     which on network filesystems such as NFS made LiTS-sized patches take
     seconds; a few hundred large reads don't. Arrays that aren't a C-ordered
     memory map (Fortran-order labels from before 2.5.0, or in-memory arrays)
-    are sliced as before.
+    are sliced as before. Zarr arrays are sliced too, which reads only the
+    chunks the patch touches.
 
     Returns:
         The slice inside the array, as a new in-memory array, and (before,
         after) zero padding per axis.
     """
     view, pad = _slice_inside(array, starts, shape)
+    if not isinstance(array, np.ndarray):
+        # Zarr arrays read only the chunks the slice touches into a new array.
+        return np.asarray(view), pad
     if not (
         isinstance(array, np.memmap)
         and array.filename
@@ -479,9 +490,7 @@ class _PatchTrainingDataset(Dataset):
     ) -> dict[int | None, np.ndarray]:
         """Return a case's foreground locations, finding them only once."""
         if index not in self._foreground_cache:
-            saved = foreground_locations.load(
-                foreground_locations.path_for(self._label_paths[index]), self._labels
-            )
+            saved = array_sources.load_foreground(self._label_paths[index], self._labels)
             if saved is None:
                 saved = foreground_locations.find(label, self._labels, rng)
             self._foreground_cache[index] = saved
@@ -529,11 +538,11 @@ class _PatchTrainingDataset(Dataset):
             )
 
         batch = {
-            "image": _to_channels_first(image),
-            "label": _to_channels_first(label),
+            "image": _to_channels_first(array_sources.read_all(image)),
+            "label": _to_channels_first(array_sources.read_all(label)),
         }
         if dtm is not None:
-            batch["dtm"] = _to_channels_first(dtm)
+            batch["dtm"] = _to_channels_first(array_sources.read_all(dtm))
         return batch
 
 
@@ -567,9 +576,15 @@ class _FullVolumeDataset(Dataset):
         return len(self._image_paths)
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        batch = {"image": _to_channels_first(_load_case(self._image_paths[index]))}
+        batch = {
+            "image": _to_channels_first(
+                array_sources.read_all(_load_case(self._image_paths[index]))
+            )
+        }
         if self._label_paths is not None:
-            batch["label"] = _to_channels_first(_load_case(self._label_paths[index]))
+            batch["label"] = _to_channels_first(
+                array_sources.read_all(_load_case(self._label_paths[index]))
+            )
         return batch
 
 

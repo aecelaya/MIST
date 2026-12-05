@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from mist.preprocessing import foreground_locations
-from mist.utils import hardware
+from mist.utils import data_format, hardware
 
 
 def _format_parameter_count(num_params: int) -> str:
@@ -190,7 +190,7 @@ def sanity_check_fold_data(
 
     # Optional: ensure file stems (patient ids) align within each split.
     def _stems(paths: Sequence[str]) -> list[str]:
-        return [Path(p).stem for p in paths]
+        return [data_format.case_id(p) for p in paths]
 
     if _stems(tr_img) != _stems(tr_lbl):
         raise ValueError(f"Fold {fold} image/label stem mismatch in training set.")
@@ -241,6 +241,50 @@ def get_npy_paths(
             more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
             raise FileNotFoundError(
                 f"Missing {len(missing)} expected files under {base}: {preview}{more}"
+            )
+    return paths
+
+
+def get_data_paths(
+    data: data_format.DataLocation,
+    array: str,
+    patient_ids: Sequence[str | Path],
+    *,
+    must_exist: bool = True,
+) -> list[str]:
+    """Get the paths the data loader reads one kind of array from, per patient.
+
+    Args:
+        data: The preprocessed data, from data_format.from_args.
+        array: data_format.IMAGE, LABEL, or DTM.
+        patient_ids: The patients, in the order to return their paths.
+        must_exist: If True, raise FileNotFoundError if any array is missing.
+
+    Returns:
+        Absolute .npy paths for NumPy data, or ``<store>/<id>/<array>`` paths
+        for a Zarr store.
+
+    Raises:
+        FileNotFoundError: If must_exist is True and any array is missing.
+    """
+    if data.format == data_format.NUMPY:
+        data_dir = Path(data.location) / data_format.NUMPY_FOLDERS[array]
+        if must_exist:
+            return get_npy_paths(data_dir=data_dir, patient_ids=patient_ids)
+        return get_npy_paths(data_dir=data_dir, patient_ids=patient_ids, must_exist=False)
+
+    ids = [str(pid) for pid in patient_ids]
+    paths = [data_format.zarr_array_path(data.location, pid, array) for pid in ids]
+    if must_exist and ids:
+        stored = data_format.zarr_case_arrays(data.location)
+        missing = [
+            path for pid, path in zip(ids, paths, strict=True) if f"{pid}/{array}" not in stored
+        ]
+        if missing:
+            preview = ", ".join(missing[:5])
+            more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            raise FileNotFoundError(
+                f"Missing {len(missing)} expected arrays in {data.location}: {preview}{more}"
             )
     return paths
 

@@ -16,8 +16,13 @@ from mist.preprocessing import foreground_locations, preprocessing_utils
 from mist.preprocessing.preprocessing_constants import PreprocessingConstants as pc
 
 # MIST imports.
-from mist.utils import io, progress_bar, sitk_io
-from mist.utils.console import print_section_header, print_success, print_warning
+from mist.utils import data_format, io, progress_bar, sitk_io
+from mist.utils.console import (
+    print_info,
+    print_section_header,
+    print_success,
+    print_warning,
+)
 
 
 def resample_image(
@@ -457,13 +462,25 @@ def preprocess_example(
     }
 
 
+def _foreground_classes_and_rng(
+    config: dict, patient_id: str
+) -> tuple[list[int], np.random.Generator]:
+    """The classes to find foreground locations for, and a per-patient generator.
+
+    The seed depends only on the patient, so reruns find the same locations.
+    """
+    classes = config["dataset_info"]["labels"][1:]
+    return classes, np.random.default_rng(zlib.crc32(patient_id.encode()))
+
+
 def _preprocess_single_patient(
     config: dict,
     patient: dict,
     image_columns: list[str],
     fg_bbox: dict | None,
-    output_dirs: dict[str, Path],
+    output_dirs: dict[str, Path] | None,
     compute_dtms: bool,
+    zarr_output: tuple[str, list[int], bool] | None = None,
 ) -> str | None:
     """Preprocess a single patient and save outputs to disk.
 
@@ -472,8 +489,11 @@ def _preprocess_single_patient(
         patient: Row from train_paths.csv as a dictionary.
         image_columns: List of image column names from config.
         fg_bbox: Foreground bounding box dict for this patient, or None.
-        output_dirs: Mapping of output type to destination directory.
+        output_dirs: Mapping of output type to destination directory, for
+            NumPy output. None with zarr_output.
         compute_dtms: Whether to compute and save DTMs.
+        zarr_output: For Zarr output, the store, the (x, y, z) chunk shape, and
+            whether to store each array as one shard.
 
     Returns:
         An error message string if processing fails, otherwise None.
@@ -490,20 +510,39 @@ def _preprocess_single_patient(
             fg_bbox=fg_bbox,
         )
 
+        label = np.ascontiguousarray(result["mask"])
+        if zarr_output is not None:
+            # A Zarr case is written in one go, locations included, so a
+            # failure leaves no half-written case behind.
+            classes, rng = _foreground_classes_and_rng(config, patient_id)
+            store, chunks, shards = zarr_output
+            arrays = {data_format.IMAGE: result["image"], data_format.LABEL: label}
+            if compute_dtms and result["dtm"] is not None:
+                arrays[data_format.DTM] = result["dtm"]
+            data_format.write_zarr_case(
+                store,
+                patient_id,
+                arrays,
+                chunks,
+                foreground_locations.find(label, classes, rng),
+                classes,
+                shards=shards,
+            )
+            return None
+
+        assert output_dirs is not None
         # Save every array in C order. Converting labels to MIST's (x, y, z)
         # order transposes them, and the data loader reads patches with
         # positioned reads only from C-order files.
         patient_npy = f"{patient_id}.npy"
         np.save(output_dirs["images"] / patient_npy, np.ascontiguousarray(result["image"]))
-        label = np.ascontiguousarray(result["mask"])
         np.save(output_dirs["labels"] / patient_npy, label)
         if compute_dtms and result["dtm"] is not None:
             np.save(output_dirs["dtms"] / patient_npy, np.ascontiguousarray(result["dtm"]))
 
         # Find where each class is once here, so training doesn't scan every
-        # label. The seed depends only on the patient, so reruns match.
-        classes = config["dataset_info"]["labels"][1:]
-        rng = np.random.default_rng(zlib.crc32(patient_id.encode()))
+        # label.
+        classes, rng = _foreground_classes_and_rng(config, patient_id)
         foreground_locations.save(
             output_dirs["foreground"] / f"{patient_id}.npz",
             foreground_locations.find(label, classes, rng),
@@ -517,6 +556,9 @@ def _preprocess_single_patient(
 
 def preprocess_dataset(args: argparse.Namespace) -> None:
     """Preprocess a MIST compatible dataset.
+
+    Writes NumPy files to --numpy or a Zarr store to --zarr; see
+    mist.utils.data_format for both layouts.
 
     Args:
         args: Namespace object with MIST arguments.
@@ -539,22 +581,40 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Training paths file not found in {args.results}.")
     df = pd.read_csv(train_paths_file)
 
-    # Create output directories for preprocessed images and labels.
-    output_dirs = {
-        "images": Path(args.numpy) / "images",
-        "labels": Path(args.numpy) / "labels",
-        "dtms": Path(args.numpy) / "dtms",
-        "foreground": Path(args.numpy) / foreground_locations.FOLDER,
-    }
-    output_dirs["images"].mkdir(parents=True, exist_ok=True)
-    output_dirs["labels"].mkdir(parents=True, exist_ok=True)
-    output_dirs["foreground"].mkdir(parents=True, exist_ok=True)
+    data = data_format.from_args(args)
+    output_dirs: dict[str, Path] | None = None
+    zarr_output: tuple[str, list[int], bool] | None = None
+    if data.format == data_format.ZARR:
+        shards = getattr(args, "zarr_shards", True) is not False
+        chunks, chunk_source = data_format.chunk_shape(config, getattr(args, "zarr_chunks", None))
+        data_format.create_zarr_store(
+            data.location, data_format.zarr_record(chunks, chunk_source, shards)
+        )
+        zarr_output = (data.location, chunks, shards)
+        print_info(
+            f"Writing a Zarr store with {chunks} chunks ({chunk_source}), "
+            + ("one shard per array." if shards else "one file per chunk.")
+        )
+    else:
+        # Create output directories for preprocessed images and labels.
+        root = Path(data.location)
+        output_dirs = {
+            "images": root / "images",
+            "labels": root / "labels",
+            "dtms": root / "dtms",
+            "foreground": root / foreground_locations.FOLDER,
+        }
+        output_dirs["images"].mkdir(parents=True, exist_ok=True)
+        output_dirs["labels"].mkdir(parents=True, exist_ok=True)
+        output_dirs["foreground"].mkdir(parents=True, exist_ok=True)
+        if args.compute_dtms:
+            output_dirs["dtms"].mkdir(parents=True, exist_ok=True)
+        data_format.write_numpy_record(root)
 
     # Apply CLI overrides to config and write back once, so downstream stages
     # (training, inference) see the correct flags regardless of which
     # combination of --compute-dtms / --no-preprocess the user passed.
     if args.compute_dtms:
-        output_dirs["dtms"].mkdir(parents=True, exist_ok=True)
         config["preprocessing"]["compute_dtms"] = True
     if args.no_preprocess:
         config["preprocessing"]["skip"] = True
@@ -565,7 +625,9 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
     print_section_header("Preprocessing dataset")
 
     if config["preprocessing"]["skip"]:
-        progress = progress_bar.get_progress_bar("Converting nifti to npy")
+        progress = progress_bar.get_progress_bar(
+            "Converting nifti to Zarr" if zarr_output else "Converting nifti to npy"
+        )
     else:
         progress = progress_bar.get_progress_bar("Preprocessing")
 
@@ -599,6 +661,7 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
                 fg_bboxes_by_id.get(patient["id"]) if crop else None,
                 output_dirs,
                 args.compute_dtms,
+                zarr_output,
             ): patient
             for patient in patients
         }

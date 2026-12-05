@@ -7,6 +7,7 @@ from pathlib import Path
 # MIST imports.
 from mist.cli import args as argmod
 from mist.preprocessing import preprocess
+from mist.utils import data_format
 from mist.utils.console import print_warning
 
 
@@ -14,12 +15,17 @@ def _parse_preprocess_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI for the preprocessing pipeline."""
     parser = argmod.ArgParser(
         formatter_class=ArgumentDefaultsHelpFormatter,
-        description="Preprocess a dataset into NumPy tensors for MIST.",
+        description="Preprocess a dataset into NumPy files or a Zarr store for MIST.",
     )
     # Add preprocessing-specific args.
     argmod.add_preprocess_args(parser)
 
-    return parser.parse_args(argv)
+    ns = parser.parse_args(argv)
+    if getattr(ns, "zarr_chunks", None) and not getattr(ns, "zarr", None):
+        parser.error("--zarr-chunks only applies with --zarr.")
+    if getattr(ns, "zarr_shards", True) is False and not getattr(ns, "zarr", None):
+        parser.error("--zarr-shards only applies with --zarr.")
+    return ns
 
 
 def _ensure_analyze_artifacts(ns: argparse.Namespace) -> Path:
@@ -40,22 +46,41 @@ def _ensure_analyze_artifacts(ns: argparse.Namespace) -> Path:
 
 
 def _prepare_preprocess_dirs(ns: argparse.Namespace) -> None:
-    """Validate and create the numpy directory for saving preprocessed data."""
-    numpy_dir = Path(ns.numpy).expanduser().resolve()
+    """Check the destination for preprocessed data, and create it if it's local.
+
+    A destination that already holds data needs --overwrite. With --zarr, the
+    store itself is created (replacing what's there) by preprocess_dataset.
+    """
+    data = data_format.from_args(ns)
+    overwrite = getattr(ns, "overwrite", False)
+    if data.format == data_format.ZARR:
+        data_format.require_zarr()
+    if data.format == data_format.ZARR and data_format.is_url(data.location):
+        if data_format.zarr_store_exists(data.location):
+            if not overwrite:
+                raise FileExistsError(
+                    f"Destination {data.location} already holds a Zarr store. "
+                    "Use --overwrite or choose a different --zarr store."
+                )
+            print_warning(f"Overwriting existing preprocessed data in {data.location}")
+        return
+
+    destination = Path(data.location)
 
     # If the target exists and is non-empty, require --overwrite.
-    if numpy_dir.exists():
+    if destination.exists():
         # Consider “non-empty” to be having any file/dir inside.
-        non_empty = any(numpy_dir.iterdir())
-        if non_empty and not getattr(ns, "overwrite", False):
+        non_empty = any(destination.iterdir())
+        if non_empty and not overwrite:
             raise FileExistsError(
-                f"Destination {numpy_dir} already contains files. "
-                "Use --overwrite or choose a different --numpy directory."
+                f"Destination {destination} already contains files. "
+                f"Use --overwrite or choose a different {data.flag} "
+                + ("directory." if data.format == data_format.NUMPY else "store.")
             )
-        if non_empty and getattr(ns, "overwrite", False):
-            print_warning(f"Overwriting existing preprocessed data in {numpy_dir}")
+        if non_empty and overwrite:
+            print_warning(f"Overwriting existing preprocessed data in {destination}")
 
-    numpy_dir.mkdir(parents=True, exist_ok=True)
+    destination.mkdir(parents=True, exist_ok=True)
 
 
 def preprocess_entry(argv: list[str] | None = None) -> None:

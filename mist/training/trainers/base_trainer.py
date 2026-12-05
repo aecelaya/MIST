@@ -39,7 +39,7 @@ from mist.training.lr_schedulers.lr_scheduler_registry import get_lr_scheduler
 from mist.training.optimizers.optimizer_registry import get_optimizer
 from mist.training.planning_constants import PlanningConstants
 from mist.training.trainers.trainer_constants import TrainerConstants
-from mist.utils import hardware, io, progress_bar
+from mist.utils import data_format, hardware, io, progress_bar
 from mist.utils.console import (
     console,
     print_error,
@@ -57,7 +57,10 @@ class BaseTrainer(ABC):
         """Initialize the trainer class."""
         self.mist_args = mist_args
         self.results_dir = Path(self.mist_args.results).expanduser().resolve()
-        self.numpy_dir = Path(self.mist_args.numpy).expanduser().resolve()
+        # Preprocessed data, from --numpy or --zarr. numpy_dir is kept for NumPy
+        # data, and None for a Zarr store.
+        self.data = data_format.from_args(self.mist_args)
+        self.numpy_dir = Path(self.data.location) if self.data.format == data_format.NUMPY else None
         self.models_dir = self.results_dir / "models"
         self.logs_dir = self.results_dir / "logs"
         self.checkpoints_dir = self.results_dir / "checkpoints"
@@ -74,8 +77,9 @@ class BaseTrainer(ABC):
         # spawned training processes don't rerun __init__.
         for problem in config_validation.find_config_problems(self.config):
             print_warning(f"config.json: {problem}")
-        for problem in training_utils.preprocessed_data_problems(self.numpy_dir):
-            print_warning(problem)
+        if self.numpy_dir is not None:
+            for problem in training_utils.preprocessed_data_problems(self.numpy_dir):
+                print_warning(problem)
         slow_half_precision = hardware.slow_half_precision_warning()
         if slow_half_precision is not None:
             print_warning(slow_half_precision)
@@ -612,33 +616,18 @@ class BaseTrainer(ABC):
             test_ids = list(self.paths.loc[self.paths["fold"] == fold]["id"])
 
             # Get list of training images and labels.
-            train_images = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "images",
-                patient_ids=train_ids,
-            )
-            train_labels = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "labels",
-                patient_ids=train_ids,
-            )
+            train_images = training_utils.get_data_paths(self.data, data_format.IMAGE, train_ids)
+            train_labels = training_utils.get_data_paths(self.data, data_format.LABEL, train_ids)
 
             # Get list of validation images and labels.
-            val_images = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "images",
-                patient_ids=test_ids,
-            )
-            val_labels = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "labels",
-                patient_ids=test_ids,
-            )
+            val_images = training_utils.get_data_paths(self.data, data_format.IMAGE, test_ids)
+            val_labels = training_utils.get_data_paths(self.data, data_format.LABEL, test_ids)
 
             # If we are using distance transform maps, get the list of training
             # distance transform maps.
             train_dtms = None
             if self._use_dtms():
-                train_dtms = training_utils.get_npy_paths(
-                    data_dir=self.numpy_dir / "dtms",
-                    patient_ids=train_ids,
-                )
+                train_dtms = training_utils.get_data_paths(self.data, data_format.DTM, train_ids)
 
             # Split training data into training and validation sets if the
             # validation percentage is greater than zero. The idea here is to

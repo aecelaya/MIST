@@ -60,6 +60,10 @@ dependencies = [
 dali = []
 train = []
 dev = ["pytest"]
+# Zarr stores for preprocessed data (mist_preprocess/mist_train --zarr). Zarr 3
+# needs Python 3.11 or newer; on 3.10 this extra installs nothing and --zarr
+# says so. Stores on S3 or GCS also need s3fs or gcsfs.
+zarr = ["zarr>=3; python_version >= '3.11'"]
 
 [project.urls]
 homepage = "https://github.com/mist-medical/MIST"

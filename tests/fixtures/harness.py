@@ -66,10 +66,14 @@ def run_pipeline(
     *,
     compute_dtms: bool = True,
     nfolds: int = 2,
+    zarr: bool = False,
+    zarr_chunks: tuple[int, int, int] | None = None,
+    zarr_shards: bool = True,
 ) -> PipelineOutputs:
     """Run analyze -> preprocess over ``dataset_json`` into the given dirs.
 
-    Uses a single worker throughout so the output is deterministic.
+    Uses a single worker throughout so the output is deterministic. With
+    ``zarr``, preprocessing writes a Zarr store at ``numpy_dir`` instead.
     """
     # Import entrypoints lazily so importing this module stays cheap and does
     # not pull heavy optional deps until the pipeline is actually run.
@@ -97,7 +101,7 @@ def run_pipeline(
     preprocess_argv = [
         "--results",
         str(results_dir),
-        "--numpy",
+        "--zarr" if zarr else "--numpy",
         str(numpy_dir),
         "--num-workers-preprocess",
         "1",
@@ -105,6 +109,10 @@ def run_pipeline(
     ]
     if compute_dtms:
         preprocess_argv.append("--compute-dtms")
+    if zarr_chunks:
+        preprocess_argv.extend(["--zarr-chunks", *(str(edge) for edge in zarr_chunks)])
+    if not zarr_shards:
+        preprocess_argv.extend(["--zarr-shards", "false"])
     preprocess_entry(preprocess_argv)
 
     return PipelineOutputs(results_dir=results_dir, numpy_dir=numpy_dir)

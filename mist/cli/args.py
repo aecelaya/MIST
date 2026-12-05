@@ -87,6 +87,30 @@ class ArgParser(ArgumentParser):
         )
 
 
+def add_data_format_args(parser: ArgParser) -> None:
+    """Add --numpy and --zarr, a required pair of which exactly one is passed.
+
+    Safe to call more than once on one parser (mist_run_all adds the preprocess
+    and train arguments to the same parser): later calls do nothing.
+    """
+    if "--numpy" in parser._option_string_actions:
+        return
+    g = parser.add_mutually_exclusive_group(required=True)
+    g.add_argument(
+        "--numpy",
+        type=str,
+        help="Folder of preprocessed NumPy data: one .npy file per case and array.",
+    )
+    g.add_argument(
+        "--zarr",
+        type=str,
+        help=(
+            "Zarr store of preprocessed data, chunked for patch reads: a local path "
+            'or a URL such as s3:// or gs://. Needs `pip install "mist-medical[zarr]"`.'
+        ),
+    )
+
+
 def add_analyzer_args(parser: ArgParser) -> None:
     """Add arguments for the Analyzer class."""
     g = parser.add_argument_group("Analyzer")
@@ -114,7 +138,26 @@ def add_preprocess_args(parser: ArgParser) -> None:
     """Add arguments for the preprocessing pipeline."""
     g = parser.add_argument_group("Preprocess")
     g.add_argument("--results", type=str, required=True, help="Path to output of MIST pipeline.")
-    g.add_argument("--numpy", type=str, required=True, help="Path to preprocessed NumPy data.")
+    add_data_format_args(parser)
+    g.add_argument(
+        "--zarr-chunks",
+        nargs=3,
+        type=positive_int,
+        metavar=("X", "Y", "Z"),
+        help=(
+            "Zarr chunk shape as three ints: X Y Z. Defaults to half the patch size "
+            "in config.json if one is set, otherwise 64 64 64. Only with --zarr."
+        ),
+    )
+    parser.boolean_flag(
+        "--zarr-shards",
+        default=True,
+        help=(
+            "Store each Zarr array as one shard file holding all its chunks, so a "
+            "case is a few files rather than hundreds. Pass false to store one "
+            "file per chunk. Only with --zarr."
+        ),
+    )
     g.add_argument(
         "--num-workers-preprocess",
         type=positive_int,
@@ -154,7 +197,7 @@ def add_train_args(parser: ArgParser) -> None:
     g = parser.add_argument_group("Train")
     # Input data.
     g.add_argument("--results", type=str, required=True, help="Path to output of MIST pipeline.")
-    g.add_argument("--numpy", type=str, required=True, help="Path to preprocessed NumPy data.")
+    add_data_format_args(parser)
 
     # Model.
     g.add_argument(

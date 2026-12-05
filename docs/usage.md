@@ -26,25 +26,27 @@ MIST also provides commands for **inference**, **ensembling**,
 order:
 
 - `--data` (**required**): Path to your dataset JSON file.
-- `--numpy` (**required**): Path to save preprocessed NumPy files.
+- `--numpy` or `--zarr` (**one is required**): Where to save the preprocessed
+  data, as NumPy files or a Zarr store. See
+  [Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
 - `--results` (**required**): Path to save pipeline outputs.
 
 It also passes on these flags from the three commands below: `--nfolds`,
 `--num-workers-analyze`, `--verify`, `--num-workers-preprocess`,
-`--no-preprocess`, `--compute-dtms`, `--model`, `--patch-size`, `--loss`,
-`--composite-loss-weighting`, `--epochs`, `--warmup-epochs`,
-`--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`, `--optimizer`,
-`--l2-penalty`, `--folds`, `--num-workers-evaluate`, `--val-percent`,
-`--validate-every`, `--pretrained-weights`, `--pretrained-config`,
-`--input-channel-strategy`, and `--overwrite`.
+`--no-preprocess`, `--compute-dtms`, `--zarr-chunks`, `--zarr-shards`,
+`--model`, `--patch-size`, `--loss`, `--composite-loss-weighting`, `--epochs`,
+`--warmup-epochs`, `--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`,
+`--optimizer`, `--l2-penalty`, `--folds`, `--num-workers-evaluate`,
+`--val-percent`, `--validate-every`, `--pretrained-weights`,
+`--pretrained-config`, `--input-channel-strategy`, and `--overwrite`.
 
 `mist_run_all` doesn't accept `--resume`, because it reruns the analysis. To
 continue an interrupted run, use `mist_train --resume`.
 
 !!! note
 
-    The `numpy` and `results` directories will be created automatically if they
-    do not already exist.
+    The `results` directory and the `--numpy` or `--zarr` destination will be
+    created automatically if they do not already exist.
 
 ### Example
 
@@ -130,7 +132,8 @@ mist_analyze --data /path/to/dataset.json \
 
 The second step in the MIST pipeline is to take the parameters gathered from the
 analysis step and use them to preprocess the dataset. This step converts raw
-NIfTI files into NumPy arrays, which will be used for training.
+NIfTI files into NumPy arrays, saved as `.npy` files or in a Zarr store, which
+will be used for training.
 
 The preprocessing stage requires the `config.json` file produced during the
 analysis step.
@@ -139,7 +142,16 @@ To run the preprocessing portion of the MIST pipeline only, use the
 `mist_preprocess` command. This command has the following arguments:
 
 - `--results` (**required**): Path to the output of the analysis step.
-- `--numpy` (**required**): Path to save the preprocessed NumPy files.
+- `--numpy` or `--zarr` (**one is required**): Where to save the preprocessed
+  data. `--numpy` takes a folder and writes one `.npy` file per case and array.
+  `--zarr` takes a local path or a URL such as `s3://` or `gs://` and writes a
+  chunked, compressed Zarr store, which reads faster on network filesystems.
+  `--zarr` needs `pip install "mist-medical[zarr]"`. See
+  [Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
+- `--zarr-chunks X Y Z`: Zarr chunk shape. _(default: half the patch size in
+  `config.json` if one is set, otherwise `64 64 64`)_
+- `--zarr-shards`: Store each Zarr array as one shard file holding all its
+  chunks. Pass `false` for one file per chunk. _(default: `true`)_
 - `--num-workers-preprocess`: Number of parallel workers for preprocessing.
   _(default: 1)_
 - `--compute-dtms`: Compute per-class Distance Transform Maps (DTMs) from ground
@@ -147,8 +159,8 @@ To run the preprocessing portion of the MIST pipeline only, use the
   boundary and are required by certain loss functions (`bl`, `hdos`, `gsl`).
 - `--no-preprocess`: Skip preprocessing steps and only convert raw NIfTI files
   into NumPy format.
-- `--overwrite`: Write into a `--numpy` folder that already has files. Without
-  it, `mist_preprocess` stops.
+- `--overwrite`: Write into a `--numpy` folder that already has files, or
+  replace an existing `--zarr` store. Without it, `mist_preprocess` stops.
 
 !!! note
 
@@ -158,14 +170,16 @@ To run the preprocessing portion of the MIST pipeline only, use the
     and normalization are all skipped. DTMs are still computed if
     `--compute-dtms` is also passed.
 
-The output folder has `images`, `labels`, and, with `--compute-dtms`, `dtms`
-folders of NumPy arrays, one per case. It also has a `foreground` folder with the
-locations of each label class in each case, which training uses to center patches
-on foreground without scanning every label. Data preprocessed by MIST 2.x
-(including 2.5.0rc0) lacks this folder, and data from 2.4.0 or earlier also
-stores labels in a slower layout. Training still works, but warns, and runs
-faster after `mist_preprocess` is run again (see
-[Upgrading to 3.0](upgrading.md)).
+With `--numpy`, the output folder has `images`, `labels`, and, with
+`--compute-dtms`, `dtms` folders of NumPy arrays, one per case. It also has a
+`foreground` folder with the locations of each label class in each case, which
+training uses to center patches on foreground without scanning every label. Data
+preprocessed by MIST 2.x (including 2.5.0rc0) lacks this folder, and data from
+2.4.0 or earlier also stores labels in a slower layout. Training still works, but
+warns, and runs faster after `mist_preprocess` is run again (see
+[Upgrading to 3.0](upgrading.md)). With `--zarr`, each case is a group in the
+store holding the same arrays and foreground locations (see
+[Preprocessed data formats](advanced_topics.md#preprocessed-data-formats)).
 
 ### Example
 
@@ -175,6 +189,13 @@ Run the MIST preprocessing pipeline and compute DTMs.
 mist_preprocess --results /path/to/analysis/results \
                 --numpy /path/to/preprocessed/data \
                 --compute-dtms
+```
+
+Or write a Zarr store, for training from a network filesystem:
+
+```console
+mist_preprocess --results /path/to/analysis/results \
+                --zarr /path/to/preprocessed/data.zarr
 ```
 
 ## Training
@@ -188,7 +209,9 @@ training settings also save the new value to `config.json`. Defaults below are
 those of a new `config.json`; without the flag, `mist_train` uses whatever the
 config says. This command has the following arguments:
 
-- `--numpy` (**required**): Path to the preprocessed NumPy data.
+- `--numpy` or `--zarr` (**one is required**): The preprocessed data, passed
+  with the same flag `mist_preprocess` wrote it with. Passing a Zarr store to
+  `--numpy`, or NumPy data to `--zarr`, stops with an error before training.
 - `--results` (**required**): Path to the output of the analysis step, where
   training writes models, logs, and predictions.
 - `--overwrite`: Train even if `results.csv` already exists. Without it,

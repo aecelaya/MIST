@@ -26,6 +26,18 @@ laptops, Linux workstations, HPC nodes, etc.
 pip install mist-medical
 ```
 
+### Zarr support (optional)
+
+To save preprocessed data in a Zarr store (`--zarr`) instead of NumPy files,
+install the `zarr` extra. It needs Python 3.11 or newer:
+
+```console
+pip install "mist-medical[zarr]"
+```
+
+For stores on S3 or Google Cloud Storage, also install `s3fs` or `gcsfs`. See
+[Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
+
 ### NVIDIA GPU
 
 Use the same command as for CPU. With PyTorch 2.9, also upgrade cuDNN:
