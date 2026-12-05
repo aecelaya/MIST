@@ -33,7 +33,15 @@ jobs:
   push_to_registry:
     name: Push Docker image to Docker Hub
     runs-on: ubuntu-latest
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # Run on manual dispatch, or after a successful PyPI upload. The upload
+    # workflow runs only on published releases, so a pull request from a fork
+    # can never start this job; the event and repository checks keep it that
+    # way even if that workflow gains other triggers later.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'release' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
 
     steps:
       - name: Check out the repo
