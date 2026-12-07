@@ -14,6 +14,7 @@ from torch import nn
 
 from mist.data_loading import augmentation
 from mist.data_loading import generic_loader as dl
+from mist.loss_functions.losses.dice import DiceLoss
 
 # MIST imports.
 from mist.training.trainers import base_trainer as bt
@@ -393,30 +394,32 @@ def test_validation_step_calls_sliding_window_and_validation_loss(
       - Sliding window inference is called with expected keyword arguments.
       - The model instance is passed as the `predictor`.
       - The ROI size and overlap come from the trainer config.
-      - The trainer's `validation_loss` is called with the prediction.
+      - Validation Dice is scored in FP32 on CPU.
     """
     t = Patch3DTrainer(mist_args)
     t.config["training"]["amp"] = False
     model = DummyModel()
 
-    # Make the patched SWI return a tensor shaped like the inputs.
-    mock_swi.side_effect = lambda **kwargs: torch.zeros_like(kwargs["inputs"])
+    prediction = torch.randn(1, 3, 5, 6, 7, dtype=torch.bfloat16)
+    mock_swi.return_value = prediction
 
-    # Replace the trainer's validation loss with a simple capturing function.
-    captured = {"y_true": None, "y_pred": None}
+    # Exercise the actual Dice preprocessing, and verify its device and dtype.
+    captured = {}
+    criterion = DiceLoss(exclude_background=True)
+    original_preprocess = criterion.preprocess
 
-    def validation_loss(y_true, y_pred):
-        """Capture arguments and return a scalar tensor."""
-        captured["y_true"] = y_true
-        captured["y_pred"] = y_pred
-        return (y_pred - y_true).pow(2).mean()
+    def preprocess(y_true, y_pred):
+        captured["label_device"] = y_true.device.type
+        captured["prediction_device"] = y_pred.device.type
+        captured["prediction_dtype"] = y_pred.dtype
+        return original_preprocess(y_true, y_pred)
 
-    t.validation_loss = validation_loss  # type: ignore[attr-defined]
-
+    criterion.preprocess = preprocess
+    t.validation_loss = criterion
     state = {"model": model}
     batch = {
-        "image": torch.ones(1, 4, dtype=torch.float32),
-        "label": torch.zeros(1, 4, dtype=torch.float32),
+        "image": torch.ones(1, 1, 5, 6, 7),
+        "label": torch.zeros(1, 1, 5, 6, 7, dtype=torch.uint8),
     }
 
     # Run validation step.
@@ -437,9 +440,13 @@ def test_validation_step_calls_sliding_window_and_validation_loss(
     assert kwargs["predictor"] is model
     assert kwargs["device"] == batch["image"].device
 
-    # Ensure validation loss consumed y_true/y_pred.
-    assert captured["y_true"] is not None
-    assert captured["y_pred"] is not None
+    assert captured == {
+        "label_device": "cpu",
+        "prediction_device": "cpu",
+        "prediction_dtype": torch.float32,
+    }
+    torch.testing.assert_close(val_loss, criterion(batch["label"], prediction.float()))
+    assert val_loss.device == batch["image"].device
 
 
 @patch("mist.training.trainers.patch_3d_trainer.predict_with_fallback")
@@ -450,10 +457,7 @@ def test_validation_step_uses_autocast_when_amp_enabled(
     t = Patch3DTrainer(mist_args)
     t.config["training"]["amp"] = True
     model = DummyModel()
-    mock_swi.side_effect = lambda **kwargs: torch.zeros_like(kwargs["inputs"])
-    t.validation_loss = (  # type: ignore[attr-defined]
-        lambda y_true, y_pred: (y_pred - y_true).pow(2).mean()
-    )
+    mock_swi.return_value = torch.zeros(1, 3, 5, 6, 7)
 
     autocast_entered = []
 
@@ -473,8 +477,8 @@ def test_validation_step_uses_autocast_when_amp_enabled(
     t.validation_step(
         state={"model": model},
         data={
-            "image": torch.ones(1, 4, dtype=torch.float32),
-            "label": torch.zeros(1, 4, dtype=torch.float32),
+            "image": torch.ones(1, 1, 5, 6, 7),
+            "label": torch.zeros(1, 1, 5, 6, 7, dtype=torch.uint8),
         },
     )
 
@@ -490,10 +494,7 @@ def test_validation_step_no_autocast_when_amp_disabled(
     t = Patch3DTrainer(mist_args)
     t.config["training"]["amp"] = False
     model = DummyModel()
-    mock_swi.side_effect = lambda **kwargs: torch.zeros_like(kwargs["inputs"])
-    t.validation_loss = (  # type: ignore[attr-defined]
-        lambda y_true, y_pred: (y_pred - y_true).pow(2).mean()
-    )
+    mock_swi.return_value = torch.zeros(1, 3, 5, 6, 7)
 
     autocast_entered = []
 
@@ -513,8 +514,8 @@ def test_validation_step_no_autocast_when_amp_disabled(
     t.validation_step(
         state={"model": model},
         data={
-            "image": torch.ones(1, 4, dtype=torch.float32),
-            "label": torch.zeros(1, 4, dtype=torch.float32),
+            "image": torch.ones(1, 1, 5, 6, 7),
+            "label": torch.zeros(1, 1, 5, 6, 7, dtype=torch.uint8),
         },
     )
 

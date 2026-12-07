@@ -6,6 +6,7 @@ import torch
 
 from mist.data_loading import augmentation, data_loader_registry
 from mist.inference.inferers.sliding_window import predict_with_fallback
+from mist.loss_functions.validation import cpu_validation_dice
 from mist.training import patch_planning
 from mist.training.trainers.base_trainer import BaseTrainer
 from mist.training.trainers.trainer_constants import TrainerConstants as constants
@@ -234,7 +235,7 @@ class Patch3DTrainer(BaseTrainer):
                 device=image.device,
             )
 
-        # Compute the loss using the criterion. Running out of memory may have left
-        # the prediction on the CPU, but the loss goes back to the GPU for reducing.
-        # Sums over a whole image can overflow FP16, so the loss is computed in FP32.
-        return self.validation_loss(label.to(pred.device), pred.float()).to(image.device)
+        # Full-volume one-hot labels and Dice intermediates can exceed GPU RAM.
+        # Keep inference on its device, compute bounded FP32 tiles on CPU, and
+        # send only the resulting scalar back for distributed reduction.
+        return cpu_validation_dice(self.validation_loss, label, pred).to(image.device)
