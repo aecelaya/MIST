@@ -1238,13 +1238,12 @@ this record existed is still accepted.
 ### Chunks and shards
 
 Each array is chunked along the spatial axes, with all channels in each chunk.
-By default the chunk is half the patch size along each axis (at least 16
-voxels), so a patch overlaps at most three chunks per axis. The patch size is
-usually planned at the start of training, after preprocessing; until then
-`config.json` says `"auto"`, and chunks default to `64 64 64`, half of a typical
-128-voxel patch. Set them yourself with `--zarr-chunks X Y Z`, for example after
-fixing the patch size with `mist_train --patch-size`. Chunks are clipped to each
-image's size.
+New configurations use automatic chunk planning: preprocessing compares bounded
+native crop reads and favors low read amplification when measured latencies are
+close. The actual layout and measurements are saved in `config.json`. Explicit
+`--zarr-chunks X Y Z` overrides the plan. Configurations without a Zarr section
+retain their previous half-patch/64-voxel defaults. Chunks are clipped to each
+image's size. See [Zarr configuration and planning](zarr_planning.md).
 
 By default each array is stored as one shard: a single file holding all its
 chunks and an index, so a case is a handful of files and a patch read opens one

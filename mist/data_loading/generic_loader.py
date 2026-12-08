@@ -485,8 +485,11 @@ class _PatchTrainingDataset(Dataset):
         extract_patches: bool,
         patch_margin: tuple[int, int, int] = (0, 0, 0),
         zarr_settings: dict[str, Any] | None = None,
+        _calibration_seed: tuple[int, int] | None = None,
     ):
         self._zarr_settings = zarr_settings
+        self._calibration_seed = _calibration_seed
+        self._calibration_draw = 0
         self._image_paths = image_paths
         self._label_paths = label_paths
         self._dtm_paths = dtm_paths
@@ -521,7 +524,17 @@ class _PatchTrainingDataset(Dataset):
         label = _load_case(self._label_paths[index])
         dtm = _load_case(self._dtm_paths[index]) if self._dtm_paths else None
 
-        rng = np.random.default_rng()
+        if self._calibration_seed is None:
+            rng = np.random.default_rng()
+        else:
+            seed, batch = self._calibration_seed
+            worker = torch.utils.data.get_worker_info()
+            workers = worker.num_workers if worker else 1
+            worker_id = worker.id if worker else 0
+            draw = self._calibration_draw
+            self._calibration_draw += 1
+            global_draw = (draw // batch) * workers * batch + worker_id * batch + draw % batch
+            rng = np.random.default_rng(int(seed) % (2**32) + global_draw)
 
         if self._extract_patches and _PAD_ON_DEVICE:
             starts, shape = _patch_window(
@@ -709,6 +722,7 @@ def get_training_dataset(
     extract_patches: bool = True,
     patch_margin: tuple[int, int, int] = (0, 0, 0),
     zarr_settings: dict[str, Any] | None = None,
+    _calibration_seed: int | None = None,
 ) -> GenericIterator:
     """Build the training iterator of foreground-oversampled patches.
 
@@ -754,6 +768,9 @@ def get_training_dataset(
         extract_patches=extract_patches,
         patch_margin=patch_margin,
         zarr_settings=zarr_settings,
+        _calibration_seed=(_calibration_seed, batch_size)
+        if _calibration_seed is not None
+        else None,
     )
     shuffle_generator = torch.Generator().manual_seed(seed + rank)
     data_loader = DataLoader(
@@ -764,8 +781,11 @@ def get_training_dataset(
         num_workers=num_workers,
         multiprocessing_context=_multiprocessing_context(num_workers),
         pin_memory=_pin_memory(),
-        prefetch_factor=(zarr_settings["prefetch_factor"] if zarr_settings and num_workers > 0
-                         else _prefetch_factor(num_workers)),
+        prefetch_factor=(
+            zarr_settings["prefetch_factor"]
+            if zarr_settings and num_workers > 0
+            else _prefetch_factor(num_workers)
+        ),
     )
     return GenericIterator(data_loader, device=_target_device(rank), endless=True)
 

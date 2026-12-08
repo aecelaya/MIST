@@ -27,17 +27,27 @@ def test_preprocessing_persists_the_layout_actually_written(tmp_path, monkeypatc
     results = tmp_path / "results"
     results.mkdir()
     (results / "config.json").write_text(json.dumps(config))
-    pd.DataFrame([dict(id="p", CT="unused", mask="unused")]).to_csv(results / "train_paths.csv", index=False)
+    pd.DataFrame([dict(id="p", CT="unused", mask="unused")]).to_csv(
+        results / "train_paths.csv", index=False
+    )
     pd.DataFrame([dict(id="p")]).to_csv(results / "fg_bboxes.csv", index=False)
     image = np.random.default_rng(7).normal(size=(12, 13, 14, 1)).astype("float32")
     label = np.zeros_like(image, dtype="uint8")
-    monkeypatch.setattr(preprocess, "preprocess_example", lambda **kwargs: dict(image=image, mask=label, dtm=None))
+    monkeypatch.setattr(
+        preprocess, "preprocess_example", lambda **kwargs: dict(image=image, mask=label, dtm=None)
+    )
     monkeypatch.setattr(preprocess.concurrent.futures, "ProcessPoolExecutor", ThreadPoolExecutor)
     store = tmp_path / "data.zarr"
-    ns = argparse.Namespace(results=str(results), numpy=None, zarr=str(store),
-                            zarr_chunks=[5, 6, 7] if cli_override else None,
-                            zarr_shards=True if cli_override else None,
-                            compute_dtms=False, no_preprocess=False, num_workers_preprocess=1)
+    ns = argparse.Namespace(
+        results=str(results),
+        numpy=None,
+        zarr=str(store),
+        zarr_chunks=[5, 6, 7] if cli_override else None,
+        zarr_shards=True if cli_override else None,
+        compute_dtms=False,
+        no_preprocess=False,
+        num_workers_preprocess=1,
+    )
     preprocess.preprocess_dataset(ns)
     saved = json.loads((results / "config.json").read_text())
     record = zarr_config.store_record(data_format.from_args(ns))
@@ -74,9 +84,17 @@ def test_older_configs_get_the_existing_runtime_defaults():
     assert zarr_config.storage_settings({})["chunks"] == "auto"
 
 
-@pytest.mark.parametrize("key,value", [("read_threads", 4), ("read_threads", True),
-                                      ("max_open_files", 0), ("prefetch_factor", 0),
-                                      ("index_cache_mb", -1), ("local_cache", "false")])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("read_threads", 4),
+        ("read_threads", True),
+        ("max_open_files", 0),
+        ("prefetch_factor", 0),
+        ("index_cache_mb", -1),
+        ("local_cache", "false"),
+    ],
+)
 def test_invalid_runtime_values_fail_clearly(key, value):
     with pytest.raises(ValueError):
         zarr_config.runtime_settings({"training": {"hardware": {"zarr": {key: value}}}})
@@ -86,14 +104,24 @@ def test_runtime_controls_reach_the_training_worker(tmp_path):
     store = str(tmp_path / "z")
     data_format.create_zarr_store(store, data_format.zarr_record([4, 4, 4], "cli"))
     image = np.ones((8, 8, 8, 1), dtype="float32")
-    data_format.write_zarr_case(store, "p", {"image": image, "label": image.astype("uint8")},
-                               [4, 4, 4], {}, [])
+    data_format.write_zarr_case(
+        store, "p", {"image": image, "label": image.astype("uint8")}, [4, 4, 4], {}, []
+    )
     settings = zarr_config.runtime_defaults()
     settings.update(read_threads=1, local_cache=False, prefetch_factor=2)
     iterator = generic_loader.get_training_dataset(
-        image_paths=[store + "/p/image"], label_paths=[store + "/p/label"], dtm_paths=None,
-        batch_size=1, roi_size=(4, 4, 4), labels=[], oversampling=0, seed=7,
-        num_workers=1, rank=0, world_size=1, zarr_settings=settings,
+        image_paths=[store + "/p/image"],
+        label_paths=[store + "/p/label"],
+        dtm_paths=None,
+        batch_size=1,
+        roi_size=(4, 4, 4),
+        labels=[],
+        oversampling=0,
+        seed=7,
+        num_workers=1,
+        rank=0,
+        world_size=1,
+        zarr_settings=settings,
     )
     try:
         assert iterator._data_loader.prefetch_factor == 2
@@ -102,3 +130,47 @@ def test_runtime_controls_reach_the_training_worker(tmp_path):
         assert batch["image"].shape == (1, 1, 4, 4, 4)
     finally:
         iterator._iterator._shutdown_workers()
+
+
+def test_auto_preprocessing_reuses_its_probe_case_once(tmp_path, monkeypatch):
+    config = build_base_config()
+    config["dataset_info"].update(images=["CT"], labels=[0, 1], modality="ct")
+    config["preprocessing"].update(skip=True, crop_to_foreground=False)
+    config["spatial_config"]["patch_size"] = [8] * 3
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "config.json").write_text(json.dumps(config))
+    patients = [dict(id=str(i), CT=str(i), mask=str(i)) for i in range(2)]
+    pd.DataFrame(patients).to_csv(results / "train_paths.csv", index=False)
+    pd.DataFrame([dict(id=str(i)) for i in range(2)]).to_csv(results / "fg_bboxes.csv", index=False)
+    calls = []
+
+    def prepare(**kwargs):
+        calls.append(kwargs["mask_path"])
+        return {
+            "image": np.ones((20, 21, 22, 1), dtype="float32"),
+            "mask": np.zeros((20, 21, 22, 1), dtype="uint8"),
+            "dtm": None,
+        }
+
+    monkeypatch.setattr(preprocess, "preprocess_example", prepare)
+    monkeypatch.setattr(preprocess.concurrent.futures, "ProcessPoolExecutor", ThreadPoolExecutor)
+    ns = argparse.Namespace(
+        results=str(results),
+        numpy=None,
+        zarr=str(tmp_path / "data.zarr"),
+        zarr_chunks=None,
+        zarr_shards=None,
+        compute_dtms=False,
+        no_preprocess=False,
+        num_workers_preprocess=1,
+    )
+    preprocess.preprocess_dataset(ns)
+    saved = json.loads((results / "config.json").read_text())
+    assert sorted(map(str, calls)) == ["0", "1"]
+    assert saved["planning"]["storage"]["status"] == "measured"
+    assert saved["preprocessing"]["zarr"]["chunks"] == saved["planning"]["storage"]["chunks"]
+    assert sorted(data_format.require_zarr().open_group(ns.zarr, mode="r").group_keys()) == [
+        "0",
+        "1",
+    ]

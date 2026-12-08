@@ -104,6 +104,7 @@ def run_all_entry(argv: list[str] | None = None) -> None:
         "l2_penalty",
         "folds",
         "num_workers_evaluate",
+        "num_cpu_workers",
         "val_percent",
         "validate_every",
         "pretrained_weights",

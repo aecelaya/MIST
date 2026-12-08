@@ -169,7 +169,10 @@ def write_numpy_record(directory: str | Path) -> None:
 
 
 def zarr_record(
-    chunks: Sequence[int], chunk_source: str, shards: bool = True, codec: dict[str, Any] | None = None
+    chunks: Sequence[int],
+    chunk_source: str,
+    shards: bool = True,
+    codec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The record saved in a Zarr store's root attributes."""
     zarr = require_zarr()

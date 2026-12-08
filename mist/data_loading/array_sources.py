@@ -34,6 +34,20 @@ _read_threads = 3
 _runtime_settings: dict[str, Any] | None = None
 
 
+def clear_zarr_cache() -> None:
+    """Release process-owned handles, for example before deleting probe stores."""
+    global _read_pool, _runtime_settings
+    _open_zarr_arrays.clear()
+    if _read_pool is not None and _read_pool_pid == os.getpid():
+        _read_pool.shutdown(wait=True)
+    _read_pool = None
+    _runtime_settings = None
+    if hasattr(os, "pread"):
+        from mist.data_loading import zarr_local
+
+        zarr_local.clear_cache()
+
+
 def configure(settings: dict[str, Any]) -> None:
     """Apply resolved settings in each worker before it opens any arrays."""
     global _read_threads, _USE_LOCAL_READ_CACHE, _runtime_settings, _read_pool

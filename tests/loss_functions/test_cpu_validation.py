@@ -79,6 +79,7 @@ def test_cpu_threads_are_restored_when_preprocessing_raises(monkeypatch):
     previous = torch.get_num_threads()
     torch.set_num_threads(8)
     try:
+
         def fail(*args):
             raise RuntimeError("test failure")
 

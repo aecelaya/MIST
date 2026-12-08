@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+import math
 import zlib
 from pathlib import Path
 from typing import Any
@@ -510,48 +511,54 @@ def _preprocess_single_patient(
             fg_bbox=fg_bbox,
         )
 
-        label = np.ascontiguousarray(result["mask"])
-        if zarr_output is not None:
-            # A Zarr case is written in one go, locations included, so a
-            # failure leaves no half-written case behind.
-            classes, rng = _foreground_classes_and_rng(config, patient_id)
-            store, chunks, shards = zarr_output
-            arrays = {data_format.IMAGE: result["image"], data_format.LABEL: label}
-            if compute_dtms and result["dtm"] is not None:
-                arrays[data_format.DTM] = result["dtm"]
-            data_format.write_zarr_case(
-                store,
-                patient_id,
-                arrays,
-                chunks,
-                foreground_locations.find(label, classes, rng),
-                classes,
-                shards=shards,
-            )
-            return None
-
-        assert output_dirs is not None
-        # Save every array in C order. Converting labels to MIST's (x, y, z)
-        # order transposes them, and the data loader reads patches with
-        # positioned reads only from C-order files.
-        patient_npy = f"{patient_id}.npy"
-        np.save(output_dirs["images"] / patient_npy, np.ascontiguousarray(result["image"]))
-        np.save(output_dirs["labels"] / patient_npy, label)
-        if compute_dtms and result["dtm"] is not None:
-            np.save(output_dirs["dtms"] / patient_npy, np.ascontiguousarray(result["dtm"]))
-
-        # Find where each class is once here, so training doesn't scan every
-        # label.
-        classes, rng = _foreground_classes_and_rng(config, patient_id)
-        foreground_locations.save(
-            output_dirs["foreground"] / f"{patient_id}.npz",
-            foreground_locations.find(label, classes, rng),
-            classes,
+        return _write_preprocessed_result(
+            config, patient_id, result, output_dirs, compute_dtms, zarr_output
         )
-
-        return None
     except Exception as exc:  # pylint: disable=broad-except
         return f"Patient {patient['id']}: {exc}"
+
+
+def _write_preprocessed_result(config, patient_id, result, output_dirs, compute_dtms, zarr_output):
+    label = np.ascontiguousarray(result["mask"])
+    if zarr_output is not None:
+        # A Zarr case is written in one go, locations included, so a
+        # failure leaves no half-written case behind.
+        classes, rng = _foreground_classes_and_rng(config, patient_id)
+        store, chunks, shards = zarr_output
+        arrays = {data_format.IMAGE: result["image"], data_format.LABEL: label}
+        if compute_dtms and result["dtm"] is not None:
+            arrays[data_format.DTM] = result["dtm"]
+        data_format.write_zarr_case(
+            store,
+            patient_id,
+            arrays,
+            chunks,
+            foreground_locations.find(label, classes, rng),
+            classes,
+            shards=shards,
+        )
+        return None
+
+    assert output_dirs is not None
+    # Save every array in C order. Converting labels to MIST's (x, y, z)
+    # order transposes them, and the data loader reads patches with
+    # positioned reads only from C-order files.
+    patient_npy = f"{patient_id}.npy"
+    np.save(output_dirs["images"] / patient_npy, np.ascontiguousarray(result["image"]))
+    np.save(output_dirs["labels"] / patient_npy, label)
+    if compute_dtms and result["dtm"] is not None:
+        np.save(output_dirs["dtms"] / patient_npy, np.ascontiguousarray(result["dtm"]))
+
+    # Find where each class is once here, so training doesn't scan every
+    # label.
+    classes, rng = _foreground_classes_and_rng(config, patient_id)
+    foreground_locations.save(
+        output_dirs["foreground"] / f"{patient_id}.npz",
+        foreground_locations.find(label, classes, rng),
+        classes,
+    )
+
+    return None
 
 
 def preprocess_dataset(args: argparse.Namespace) -> None:
@@ -583,6 +590,19 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
 
     from mist.utils import zarr_config
 
+    if args.compute_dtms:
+        config["preprocessing"]["compute_dtms"] = True
+    if args.no_preprocess:
+        config["preprocessing"]["skip"] = True
+    fg_bboxes_file = results_dir / "fg_bboxes.csv"
+    if not fg_bboxes_file.exists():
+        raise FileNotFoundError(f"Foreground bounding box file not found: {fg_bboxes_file}")
+    fg_bboxes = pd.read_csv(fg_bboxes_file)
+    fg_bboxes_by_id = {
+        row["id"]: {k: v for k, v in row.items() if k != "id"}
+        for row in fg_bboxes.to_dict(orient="records")
+    }
+    prepared = None
     data = data_format.from_args(args)
     output_dirs: dict[str, Path] | None = None
     zarr_output: tuple[str, list[int], bool] | None = None
@@ -592,9 +612,72 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
         )
         shards = storage["shards"]
         override = None if storage["chunks"] == "auto" else storage["chunks"]
+        previous = config.get("planning", {}).get("storage", {})
+        if (
+            getattr(args, "zarr_chunks", None) is None
+            and previous.get("chunks_auto")
+            and storage["chunks"] == previous.get("chunks")
+        ):
+            override = None
         chunks, chunk_source = data_format.chunk_shape(config, override)
         if getattr(args, "zarr_chunks", None) is None and override is not None:
             chunk_source = "config"
+        if override is None and config["preprocessing"].get("zarr") and not df.empty:
+            from mist.preprocessing import zarr_planning
+
+            def bbox_volume(patient):
+                bbox = fg_bboxes_by_id.get(patient["id"], {})
+                return math.prod(
+                    max(1, bbox.get(f"{axis}_end", 1) - bbox.get(f"{axis}_start", 0) + 1)
+                    for axis in ("x", "y", "z")
+                )
+
+            if not data_format.is_url(data.location):
+                Path(data.location).mkdir(parents=True, exist_ok=True)
+            candidates = sorted(df.to_dict(orient="records"), key=bbox_volume)
+            patient = candidates[len(candidates) // 2]
+            print_info("Preparing a representative case for Zarr storage planning...")
+            try:
+                result = preprocess_example(
+                    config=config,
+                    image_paths_list=[patient[col] for col in config["dataset_info"]["images"]],
+                    mask_path=patient["mask"],
+                    fg_bbox=fg_bboxes_by_id.get(patient["id"])
+                    if config["preprocessing"]["crop_to_foreground"]
+                    else None,
+                )
+                prepared = (patient, result)
+                arrays = {
+                    data_format.IMAGE: result["image"],
+                    data_format.LABEL: np.ascontiguousarray(result["mask"]),
+                }
+                if args.compute_dtms and result["dtm"] is not None:
+                    arrays[data_format.DTM] = result["dtm"]
+                try:
+                    chunks, plan = zarr_planning.plan_storage(config, data, arrays, storage)
+                finally:
+                    del arrays
+                plan["sample_case"] = str(patient["id"])
+                plan["chunks_auto"] = True
+                config.setdefault("planning", {})["storage"] = plan
+                chunk_source = "storage_plan" if plan["status"] == "measured" else "default"
+            except Exception as error:
+                config.setdefault("planning", {})["storage"] = {
+                    "status": "fallback",
+                    "reason": type(error).__name__,
+                    "chunks": chunks,
+                    "chunks_auto": True,
+                }
+                print_warning(
+                    f"Zarr storage planning could not finish ({type(error).__name__}); keeping {chunks}."
+                )
+        if override is not None:
+            config.setdefault("planning", {})["storage"] = {
+                "status": "explicit",
+                "chunks": chunks,
+                "chunks_auto": False,
+                "source": chunk_source,
+            }
         record = data_format.zarr_record(chunks, chunk_source, shards, storage["codec"])
         data_format.create_zarr_store(data.location, record)
         zarr_config.record_storage(config, record)
@@ -639,26 +722,24 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
     else:
         progress = progress_bar.get_progress_bar("Preprocessing")
 
-    # Check if foreground bounding box file exists and read it.
-    fg_bboxes_file = results_dir / "fg_bboxes.csv"
-    if not fg_bboxes_file.exists():
-        raise FileNotFoundError(
-            f"Foreground bounding box (fg_bboxes.csv) file not found in {args.results}."
-        )
-    fg_bboxes = pd.read_csv(fg_bboxes_file)
-
-    # Pre-build a per-patient fg_bbox lookup for O(1) access in workers.
-    fg_bboxes_by_id = {
-        row["id"]: {k: v for k, v in row.items() if k != "id"}
-        for row in fg_bboxes.to_dict(orient="records")
-    }
-
     image_columns = config["dataset_info"]["images"]
     crop = config["preprocessing"]["crop_to_foreground"]
     patients = df.to_dict(orient="records")
+    prepared_error = None
+    if prepared is not None:
+        patient, result = prepared
+        try:
+            _write_preprocessed_result(
+                config, str(patient["id"]), result, output_dirs, args.compute_dtms, zarr_output
+            )
+            patients = [row for row in patients if row["id"] != patient["id"]]
+        except Exception as error:
+            prepared_error = f"Patient {patient['id']}: {error}"
+            patients = [row for row in patients if row["id"] != patient["id"]]
+        del result, prepared
     max_workers = getattr(args, "num_workers_preprocess", 1)
 
-    error_messages = []
+    error_messages = [prepared_error] if prepared_error else []
     with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
         future_to_patient = {
             executor.submit(

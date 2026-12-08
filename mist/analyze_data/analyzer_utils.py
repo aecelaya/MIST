@@ -315,9 +315,18 @@ def build_base_config() -> dict[str, Any]:
             "normalize_dtms": True,
             "data_format": None,
             "zarr": {
-                "chunks": "auto", "shards": True,
+                "chunks": "auto",
+                "shards": True,
                 "codec": {"name": "blosc", "cname": "zstd", "clevel": 3, "shuffle": "shuffle"},
-                "format_version": None, "zarr_version": None, "chunk_source": None,
+                "format_version": None,
+                "zarr_version": None,
+                "chunk_source": None,
+                "planning": {
+                    "max_seconds": 30,
+                    "sample_mb": 128,
+                    "read_trials": 4,
+                    "latency_tolerance": 0.25,
+                },
             },
         },
         "model": {
@@ -376,9 +385,23 @@ def build_base_config() -> dict[str, Any]:
             },
             "hardware": {
                 "num_gpus": None,
-                "num_cpu_workers": 4,
-                "zarr": {"read_threads": 3, "local_cache": True, "max_open_files": 256,
-                         "index_cache_mb": 8, "prefetch_factor": 4},
+                "num_cpu_workers": "auto",
+                "zarr": {
+                    "read_threads": 3,
+                    "local_cache": True,
+                    "max_open_files": 256,
+                    "index_cache_mb": 8,
+                    "prefetch_factor": 4,
+                    "planning": {
+                        "worker_candidates": [4, 8, 12],
+                        "max_seconds": 120,
+                        "warmup_batches": 20,
+                        "timed_batches": 256,
+                        "pipeline_steps": 32,
+                        "rounds": 2,
+                        "tolerance": 0.05,
+                    },
+                },
                 "master_addr": "localhost",
                 "master_port": 12345,
                 # Resolved against the current hardware at train time (mirrors

@@ -111,6 +111,13 @@ class BaseTrainer(ABC):
 
         # Prepare folds.
         self._setup_folds()
+        from mist.training import data_loading_planning
+
+        first_fold = self.config["training"].get("folds")
+        fold = first_fold[0] if first_fold else 0
+        data_loading_planning.resolve_runtime(
+            self.config, self.data, getattr(self, "folds", {}).get(fold, {})
+        )
         zarr_config.record_runtime(self.config, self.data)
         io.write_json_file(self.config_json, self.config)
 
@@ -285,6 +292,11 @@ class BaseTrainer(ABC):
         # for the same reason as AMP -- the analyze-time machine that wrote
         # the original config may differ from the train-time machine.
         hw = self.config["training"]["hardware"]
+        workers = getattr(self.mist_args, "num_cpu_workers", None)
+        if workers is not None:
+            hw["num_cpu_workers"] = workers
+            if workers != "auto":
+                self.config.get("planning", {}).get("data_loading", {})["workers_auto"] = False
         hw["communication_backend"] = hardware.resolve_communication_backend(
             hw["communication_backend"]
         )
@@ -515,16 +527,20 @@ class BaseTrainer(ABC):
         spatial["patch_size"] = plan.patch_size
         training["batch_size_per_gpu"] = plan.batch_size_per_gpu
 
-        self.config.setdefault("planning", {}).update({
-            "architecture": architecture,
-            "patch_size": plan.patch_size,
-            "batch_size_per_gpu": plan.batch_size_per_gpu,
-            "gpu_memory_gb": round(planned_for / gib, 1),
-            "memory_budget_gb": budget_gb,
-            "amp": training["amp"] if training["amp"] == hardware.FP16 else bool(training["amp"]),
-            "amp_auto": amp_auto,
-            "estimated_gpu_memory_gb": round(plan.estimated_bytes / gib, 1),
-        })
+        self.config.setdefault("planning", {}).update(
+            {
+                "architecture": architecture,
+                "patch_size": plan.patch_size,
+                "batch_size_per_gpu": plan.batch_size_per_gpu,
+                "gpu_memory_gb": round(planned_for / gib, 1),
+                "memory_budget_gb": budget_gb,
+                "amp": training["amp"]
+                if training["amp"] == hardware.FP16
+                else bool(training["amp"]),
+                "amp_auto": amp_auto,
+                "estimated_gpu_memory_gb": round(plan.estimated_bytes / gib, 1),
+            }
+        )
         io.write_json_file(self.config_json, self.config)
         print_success(
             f"Patch {plan.patch_size}, batch size {plan.batch_size_per_gpu} per GPU, about "

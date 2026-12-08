@@ -148,8 +148,9 @@ To run the preprocessing portion of the MIST pipeline only, use the
   chunked, compressed Zarr store, which reads faster on network filesystems.
   `--zarr` needs `pip install "mist-medical[zarr]"`. See
   [Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
-- `--zarr-chunks X Y Z`: Zarr chunk shape. _(default: half the patch size in
-  `config.json` if one is set, otherwise `64 64 64`)_
+- `--zarr-chunks X Y Z`: Override the configured or automatically planned Zarr
+  chunk shape. New configurations compare bounded crop reads before writing the
+  full dataset. See [Zarr planning](zarr_planning.md).
 - `--zarr-shards`: Store each Zarr array as one shard file holding all its
   chunks. Pass `false` for one file per chunk. _(default: `true`)_
 - `--num-workers-preprocess`: Number of parallel workers for preprocessing.

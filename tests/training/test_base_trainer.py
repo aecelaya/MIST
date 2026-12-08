@@ -2523,3 +2523,15 @@ def test_checkpoint_keeps_the_fp16_gradient_scale(tmp_pipeline, mist_args, monke
     fresh = trainer.build_components(rank=0, world_size=1)
     trainer.load_checkpoint(fold=0, state=fresh)
     assert fresh["grad_scaler"].get_scale() == 128.0
+
+
+def test_worker_cli_override_disables_saved_auto_choice(tmp_pipeline, mist_args):
+    results, _ = tmp_pipeline
+    path = results / "config.json"
+    config = json.loads(path.read_text())
+    config["planning"] = {"data_loading": {"workers_auto": True, "num_cpu_workers": 8}}
+    path.write_text(json.dumps(config))
+    mist_args.num_cpu_workers = 8
+    trainer = DummyTrainer(mist_args)
+    assert trainer.config["training"]["hardware"]["num_cpu_workers"] == 8
+    assert not trainer.config["planning"]["data_loading"]["workers_auto"]

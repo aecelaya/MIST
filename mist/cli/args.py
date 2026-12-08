@@ -22,6 +22,11 @@ def positive_int(value: str | int) -> int:
     return integer_value
 
 
+def worker_count(value: str | int) -> str | int:
+    """An explicit worker count, or automatic Zarr calibration."""
+    return "auto" if value == "auto" else non_negative_int(value)
+
+
 def positive_float(value: str | float) -> float:
     """Check if the input is a positive float."""
     float_value = float(value)
@@ -144,10 +149,7 @@ def add_preprocess_args(parser: ArgParser) -> None:
         nargs=3,
         type=positive_int,
         metavar=("X", "Y", "Z"),
-        help=(
-            "Zarr chunk shape as three ints: X Y Z. Defaults to half the patch size "
-            "in config.json if one is set, otherwise 64 64 64. Only with --zarr."
-        ),
+        help=("Override the automatically planned Zarr chunk shape with X Y Z. Only with --zarr."),
     )
     parser.boolean_flag(
         "--zarr-shards",
@@ -265,6 +267,12 @@ def add_train_args(parser: ArgParser) -> None:
         help="L2 penalty (weight decay).",
     )
     g.add_argument("--folds", nargs="+", type=int, help="Specify which folds to run.")
+    g.add_argument(
+        "--num-cpu-workers",
+        type=worker_count,
+        default=None,
+        help="DataLoader workers per GPU, or auto to calibrate Zarr loading.",
+    )
     g.add_argument(
         "--val-percent",
         type=float_0_1,
