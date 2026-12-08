@@ -10,6 +10,7 @@ import builtins
 import json
 import multiprocessing
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -131,10 +132,11 @@ def test_missing_zarr_names_the_extra(monkeypatch):
         data_format.require_zarr()
 
 
-def test_old_zarr_is_rejected(monkeypatch):
-    """Zarr 2 isn't enough."""
+@pytest.mark.parametrize("unsupported_version", ["2.18.3", "3.0.0", "3.1.5", "4.0.0"])
+def test_old_zarr_is_rejected(monkeypatch, unsupported_version):
+    """Unsupported Zarr versions fail clearly."""
     zarr = pytest.importorskip("zarr")
-    monkeypatch.setattr(zarr, "__version__", "2.18.3")
+    monkeypatch.setattr(zarr, "__version__", unsupported_version)
     with pytest.raises(ImportError, match="Zarr 3"):
         data_format.require_zarr()
 
@@ -464,3 +466,67 @@ def test_unsharded_store_matches_too(both_formats, tmp_path_factory):
         array = zarr.open_array(f"{out.numpy_dir}/{pid}/image", mode="r")
         assert array.shards is None
         np.testing.assert_array_equal(array[...], np.load(npy))
+
+
+@pytest.mark.parametrize("starts", [(1, 2, 3), (-3, -2, -1), (100, 100, 100)])
+def test_concurrent_case_patch_preserves_images_labels_dtms_and_padding(both_formats, starts):
+    """Parallel Zarr reads equal NumPy for interior, padded, and empty crops."""
+    shape = (13, 12, 11)
+    arrays = [
+        array_sources.open_array(both_formats["zarr"][key][0]) for key in ["image", "label", "dtm"]
+    ]
+    expected = [
+        gl._read_inside(array_sources.open_array(both_formats["numpy"][key][0]), starts, shape)
+        for key in ["image", "label", "dtm"]
+    ]
+    actual, pad = gl._read_case_inside(arrays, starts, shape)
+    assert pad == expected[0][1]
+    for got, (want, _) in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_case_patch_reads_overlap_and_preserve_array_order():
+    """All three array reads must start before any can finish."""
+    barrier = threading.Barrier(3, timeout=5)
+
+    class Source:
+        def __init__(self, value):
+            self.value = value
+
+        def __getitem__(self, selection):
+            barrier.wait()
+            return np.full((2, 2, 2, 1), self.value, dtype=np.float32)
+
+    outputs = array_sources.read_case_patch([Source(i) for i in range(3)], (slice(None),) * 3)
+    assert [int(output[0, 0, 0, 0]) for output in outputs] == [0, 1, 2]
+
+
+def test_concurrent_case_patch_propagates_read_errors():
+    class Broken:
+        def __getitem__(self, selection):
+            raise OSError("broken shard")
+
+    with pytest.raises(OSError, match="broken shard"):
+        array_sources.read_case_patch([Broken(), Broken()], (slice(None),) * 3)
+
+
+@pytest.mark.parametrize("context", ["fork", "spawn"])
+def test_patch_workers_read_after_parent_started_zarr_threads(both_formats, context):
+    """Worker processes must not reuse a thread pool inherited from the parent."""
+    if context not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"{context} is unavailable")
+    paths = both_formats["zarr"]
+    arrays = [array_sources.open_array(paths[key][0]) for key in ["image", "label"]]
+    array_sources.read_case_patch(arrays, (slice(0, 3),) * 3)
+    dataset = _dataset(paths, both_formats["config"])
+    loader = DataLoader(
+        dataset,
+        batch_size=1,
+        num_workers=1,
+        multiprocessing_context=context,
+        collate_fn=gl._collate_patches,
+    )
+    for batch in loader:
+        samples = batch.get("_unpadded")
+        image = samples[0]["image"] if samples else batch["image"]
+        assert torch.isfinite(image).all()

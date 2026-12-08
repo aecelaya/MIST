@@ -361,6 +361,24 @@ def _read_inside(
     return block[:, :, w0 : w0 + cols], pad
 
 
+def _read_case_inside(
+    arrays: Sequence[Any], starts: Sequence[int], shape: Sequence[int]
+) -> tuple[list[np.ndarray], list[tuple[int, int]]]:
+    """Read an identical crop from each array, overlapping Zarr array reads."""
+    if any(isinstance(array, np.ndarray) for array in arrays):
+        reads = [_read_inside(array, starts, shape) for array in arrays]
+        return [read for read, _ in reads], reads[0][1]
+    inside = []
+    pad = []
+    for start, size, dim in zip(starts, shape, arrays[0].shape[:3], strict=True):
+        low = min(max(0, start), dim)
+        high = max(min(dim, start + size), low)
+        inside.append(slice(low, high))
+        before = min(max(low - start, 0), size - (high - low))
+        pad.append((before, size - before - (high - low)))
+    return array_sources.read_case_patch(arrays, tuple(inside)), pad
+
+
 def _pad_on_device(array: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
     """Zero-pad a (C, D, H, W) tensor by (before, after) amounts per spatial axis."""
     widths = [int(amount) for axis in reversed(range(3)) for amount in pad[axis]]
@@ -433,18 +451,16 @@ def _extract_patch(
 def _to_channels_first(array: np.ndarray) -> torch.Tensor:
     """Move a (D, H, W, C) array to (C, D, H, W).
 
-    Uses `np.array(..., order="C")` (default `copy=True`) rather than
-    `np.ascontiguousarray`, which is a no-op -- returns the input unchanged,
-    no copy -- whenever it's already C-contiguous. That's not just a missed
-    optimization: a moveaxis view over `_load_case`'s memory-mapped (read-
-    only) `.npy` reads can already be C-contiguous (e.g. `_FullVolumeDataset`,
-    which never crops), so `ascontiguousarray` would silently hand back a
-    read-only array wrapped in a torch.Tensor -- PyTorch warns loudly about
-    exactly this ("writing to this tensor will result in undefined
-    behavior"). `np.array()`'s default `copy=True` guarantees an actually
-    new, writable buffer regardless of the input's contiguity.
+    Already writable, contiguous crops can be wrapped without another copy.
+    Read-only memory maps and noncontiguous channel layouts are copied into a
+    writable C-order buffer before tensor conversion.
     """
-    return torch.from_numpy(np.array(np.moveaxis(array, -1, 0), order="C"))
+    channels_first = np.moveaxis(array, -1, 0)
+    # Zarr crops are fresh writable arrays. Keep them when already contiguous;
+    # read-only memmaps and strided crops still need a writable contiguous copy.
+    if not channels_first.flags.writeable or not channels_first.flags.c_contiguous:
+        channels_first = np.array(channels_first, order="C")
+    return torch.from_numpy(channels_first)
 
 
 class _PatchTrainingDataset(Dataset):
@@ -513,15 +529,16 @@ class _PatchTrainingDataset(Dataset):
                 self._patch_margin,
                 lambda: self._cached_locations(index, label, rng),
             )
-            image, pad = _read_inside(image, starts, shape)
-            label, _ = _read_inside(label, starts, shape)
+            arrays = [image, label] + ([dtm] if dtm is not None else [])
+            patches, pad = _read_case_inside(arrays, starts, shape)
+            image, label = patches[:2]
             batch = {
                 "image": _to_channels_first(image),
                 "label": _to_channels_first(label),
                 "pad": torch.tensor(pad, dtype=torch.int64),
             }
             if dtm is not None:
-                batch["dtm"] = _to_channels_first(_read_inside(dtm, starts, shape)[0])
+                batch["dtm"] = _to_channels_first(patches[2])
             return batch
 
         if self._extract_patches:

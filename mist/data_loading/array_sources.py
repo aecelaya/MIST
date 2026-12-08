@@ -15,6 +15,8 @@ cache, so both start methods open their own arrays.
 """
 
 import os
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -25,6 +27,9 @@ from mist.utils import data_format
 # Zarr arrays this process has opened, by path, and the process they belong to.
 _open_zarr_arrays: dict[str, Any] = {}
 _cache_pid: int | None = None
+_read_pool: ThreadPoolExecutor | None = None
+_read_pool_pid: int | None = None
+_USE_LOCAL_READ_CACHE = True
 
 
 def _open_zarr(path: str) -> Any:
@@ -35,7 +40,12 @@ def _open_zarr(path: str) -> Any:
     array = _open_zarr_arrays.get(path)
     if array is None:
         zarr = data_format.require_zarr()
-        array = zarr.open_array(path, mode="r")
+        if _USE_LOCAL_READ_CACHE and hasattr(os, "pread") and not data_format.is_url(path):
+            from mist.data_loading.zarr_local import TrainingLocalStore
+
+            array = zarr.open_array(store=TrainingLocalStore(path), mode="r")
+        else:
+            array = zarr.open_array(path, mode="r")
         _open_zarr_arrays[path] = array
     return array
 
@@ -74,3 +84,20 @@ def load_foreground(
             f"{case}/{data_format.FOREGROUND_GROUP}", labels
         )
     return foreground_locations.load(foreground_locations.path_for(label_path), labels)
+
+
+def read_case_patch(arrays: Sequence[Any], selection: tuple[slice, ...]) -> list[np.ndarray]:
+    """Read matching crops concurrently, preserving array order and exceptions.
+
+    Called only for Zarr sources. A process owns one bounded pool, created lazily
+    after fork/spawn, so images, labels, and optional DTMs can overlap I/O without
+    starting threads per sample. Array handles still belong to the loader worker.
+    """
+    global _read_pool, _read_pool_pid
+    if len(arrays) == 1:
+        return [np.asarray(arrays[0][selection])]
+    if _read_pool_pid != os.getpid():
+        _read_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="mist-zarr")
+        _read_pool_pid = os.getpid()
+    futures = [_read_pool.submit(array.__getitem__, selection) for array in arrays]
+    return [np.asarray(future.result()) for future in futures]

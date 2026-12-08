@@ -30,6 +30,7 @@ import functools
 import json
 import math
 import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -129,9 +130,11 @@ def require_zarr() -> Any:
         import zarr
     except ImportError as exc:
         raise ImportError(f"--zarr needs the Zarr package. {_INSTALL_HINT}") from exc
-    if int(zarr.__version__.split(".")[0]) < 3:
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", zarr.__version__)
+    version = tuple(int(part) for part in match.groups()) if match else (0, 0, 0)
+    if version < (3, 1, 6) or version[0] != 3:
         raise ImportError(
-            f"--zarr needs Zarr 3 or newer, but Zarr {zarr.__version__} is installed. "
+            f"--zarr needs Zarr 3.1.6 or newer within version 3, but Zarr {zarr.__version__} is installed. "
             + _INSTALL_HINT
         )
     return zarr
