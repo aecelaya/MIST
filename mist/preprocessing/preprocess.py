@@ -581,15 +581,23 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Training paths file not found in {args.results}.")
     df = pd.read_csv(train_paths_file)
 
+    from mist.utils import zarr_config
+
     data = data_format.from_args(args)
     output_dirs: dict[str, Path] | None = None
     zarr_output: tuple[str, list[int], bool] | None = None
     if data.format == data_format.ZARR:
-        shards = getattr(args, "zarr_shards", True) is not False
-        chunks, chunk_source = data_format.chunk_shape(config, getattr(args, "zarr_chunks", None))
-        data_format.create_zarr_store(
-            data.location, data_format.zarr_record(chunks, chunk_source, shards)
+        storage = zarr_config.storage_settings(
+            config, getattr(args, "zarr_chunks", None), getattr(args, "zarr_shards", None)
         )
+        shards = storage["shards"]
+        override = None if storage["chunks"] == "auto" else storage["chunks"]
+        chunks, chunk_source = data_format.chunk_shape(config, override)
+        if getattr(args, "zarr_chunks", None) is None and override is not None:
+            chunk_source = "config"
+        record = data_format.zarr_record(chunks, chunk_source, shards, storage["codec"])
+        data_format.create_zarr_store(data.location, record)
+        zarr_config.record_storage(config, record)
         zarr_output = (data.location, chunks, shards)
         print_info(
             f"Writing a Zarr store with {chunks} chunks ({chunk_source}), "
@@ -610,6 +618,7 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
         if args.compute_dtms:
             output_dirs["dtms"].mkdir(parents=True, exist_ok=True)
         data_format.write_numpy_record(root)
+        zarr_config.record_storage(config, {"format": "numpy"})
 
     # Apply CLI overrides to config and write back once, so downstream stages
     # (training, inference) see the correct flags regardless of which
@@ -618,8 +627,7 @@ def preprocess_dataset(args: argparse.Namespace) -> None:
         config["preprocessing"]["compute_dtms"] = True
     if args.no_preprocess:
         config["preprocessing"]["skip"] = True
-    if args.compute_dtms or args.no_preprocess:
-        io.write_json_file(config_path, config)
+    io.write_json_file(config_path, config)
 
     # Print preprocessing message and get progress bar.
     print_section_header("Preprocessing dataset")

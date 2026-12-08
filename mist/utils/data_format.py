@@ -168,7 +168,9 @@ def write_numpy_record(directory: str | Path) -> None:
     (Path(directory) / RECORD_FILE).write_text(json.dumps(record, indent=2) + "\n")
 
 
-def zarr_record(chunks: Sequence[int], chunk_source: str, shards: bool = True) -> dict[str, Any]:
+def zarr_record(
+    chunks: Sequence[int], chunk_source: str, shards: bool = True, codec: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The record saved in a Zarr store's root attributes."""
     zarr = require_zarr()
     return {
@@ -177,7 +179,7 @@ def zarr_record(chunks: Sequence[int], chunk_source: str, shards: bool = True) -
         "chunks": [int(edge) for edge in chunks],
         "chunk_source": chunk_source,
         "shards": "one per array" if shards else "none",
-        "codec": dict(CODEC),
+        "codec": dict(codec or CODEC),
         "zarr_version": zarr.__version__,
     }
 
@@ -322,8 +324,9 @@ def write_zarr_case(
     from mist.preprocessing import foreground_locations
 
     zarr = require_zarr()
-    codec = {key: value for key, value in CODEC.items() if key != "name"}
     root = zarr.open_group(location, mode="r+")
+    recorded_codec = root.attrs.get(RECORD_ATTRIBUTE, {}).get("codec", CODEC)
+    codec = {key: value for key, value in recorded_codec.items() if key != "name"}
     group = root.create_group(patient_id, overwrite=True)
     try:
         for name, array in arrays.items():

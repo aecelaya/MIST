@@ -4,13 +4,13 @@ from typing import Any
 
 import torch
 
-from mist.data_loading import augmentation, data_loader_registry
+from mist.data_loading import array_sources, augmentation, data_loader_registry
 from mist.inference.inferers.sliding_window import predict_with_fallback
 from mist.loss_functions.validation import cpu_validation_dice
 from mist.training import patch_planning
 from mist.training.trainers.base_trainer import BaseTrainer
 from mist.training.trainers.trainer_constants import TrainerConstants as constants
-from mist.utils import hardware
+from mist.utils import data_format, hardware, zarr_config
 
 
 def foreground_prob(training: dict[str, Any]) -> float:
@@ -69,7 +69,12 @@ class Patch3DTrainer(BaseTrainer):
         loader = data_loader_registry.get_data_loader_from_registry(
             training["hardware"]["data_loader"]
         )
+        extra = {}
+        if self.data.format == data_format.ZARR:
+            extra["zarr_settings"] = zarr_config.runtime_settings(self.config)
+            array_sources.configure(extra["zarr_settings"])
         train_loader = loader.get_training_dataset(
+            **extra,
             extract_patches=True,
             image_paths=fold_data["train_images"],
             label_paths=fold_data["train_labels"],

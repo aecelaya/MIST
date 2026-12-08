@@ -313,6 +313,12 @@ def build_base_config() -> dict[str, Any]:
             },
             "compute_dtms": False,
             "normalize_dtms": True,
+            "data_format": None,
+            "zarr": {
+                "chunks": "auto", "shards": True,
+                "codec": {"name": "blosc", "cname": "zstd", "clevel": 3, "shuffle": "shuffle"},
+                "format_version": None, "zarr_version": None, "chunk_source": None,
+            },
         },
         "model": {
             "architecture": "nnunet-plain",
@@ -371,6 +377,8 @@ def build_base_config() -> dict[str, Any]:
             "hardware": {
                 "num_gpus": None,
                 "num_cpu_workers": 4,
+                "zarr": {"read_threads": 3, "local_cache": True, "max_open_files": 256,
+                         "index_cache_mb": 8, "prefetch_factor": 4},
                 "master_addr": "localhost",
                 "master_port": 12345,
                 # Resolved against the current hardware at train time (mirrors

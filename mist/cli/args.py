@@ -151,7 +151,7 @@ def add_preprocess_args(parser: ArgParser) -> None:
     )
     parser.boolean_flag(
         "--zarr-shards",
-        default=True,
+        default=None,
         help=(
             "Store each Zarr array as one shard file holding all its chunks, so a "
             "case is a few files rather than hundreds. Pass false to store one "

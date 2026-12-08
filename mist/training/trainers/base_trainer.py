@@ -39,7 +39,7 @@ from mist.training.lr_schedulers.lr_scheduler_registry import get_lr_scheduler
 from mist.training.optimizers.optimizer_registry import get_optimizer
 from mist.training.planning_constants import PlanningConstants
 from mist.training.trainers.trainer_constants import TrainerConstants
-from mist.utils import data_format, hardware, io, progress_bar
+from mist.utils import data_format, hardware, io, progress_bar, zarr_config
 from mist.utils.console import (
     console,
     print_error,
@@ -111,6 +111,8 @@ class BaseTrainer(ABC):
 
         # Prepare folds.
         self._setup_folds()
+        zarr_config.record_runtime(self.config, self.data)
+        io.write_json_file(self.config_json, self.config)
 
         # Set up validation loss.
         self.validation_loss = DiceLoss(exclude_background=True)
@@ -430,7 +432,7 @@ class BaseTrainer(ABC):
         again, since which is faster can depend on the network.
         """
         planning = self.config.get("planning")
-        if not planning:
+        if not planning or "architecture" not in planning:
             return
         architecture = self.config["model"]["architecture"]
         if canonical_architecture(planning["architecture"]) == canonical_architecture(architecture):
@@ -513,7 +515,7 @@ class BaseTrainer(ABC):
         spatial["patch_size"] = plan.patch_size
         training["batch_size_per_gpu"] = plan.batch_size_per_gpu
 
-        self.config["planning"] = {
+        self.config.setdefault("planning", {}).update({
             "architecture": architecture,
             "patch_size": plan.patch_size,
             "batch_size_per_gpu": plan.batch_size_per_gpu,
@@ -522,7 +524,7 @@ class BaseTrainer(ABC):
             "amp": training["amp"] if training["amp"] == hardware.FP16 else bool(training["amp"]),
             "amp_auto": amp_auto,
             "estimated_gpu_memory_gb": round(plan.estimated_bytes / gib, 1),
-        }
+        })
         io.write_json_file(self.config_json, self.config)
         print_success(
             f"Patch {plan.patch_size}, batch size {plan.batch_size_per_gpu} per GPU, about "

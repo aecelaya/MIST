@@ -30,6 +30,28 @@ _cache_pid: int | None = None
 _read_pool: ThreadPoolExecutor | None = None
 _read_pool_pid: int | None = None
 _USE_LOCAL_READ_CACHE = True
+_read_threads = 3
+_runtime_settings: dict[str, Any] | None = None
+
+
+def configure(settings: dict[str, Any]) -> None:
+    """Apply resolved settings in each worker before it opens any arrays."""
+    global _read_threads, _USE_LOCAL_READ_CACHE, _runtime_settings, _read_pool
+    if settings == _runtime_settings:
+        return
+    _open_zarr_arrays.clear()
+    if _read_pool is not None and _read_pool_pid == os.getpid():
+        _read_pool.shutdown(wait=True)
+    _read_pool = None
+    _read_threads = settings["read_threads"]
+    _USE_LOCAL_READ_CACHE = settings["local_cache"]
+    if hasattr(os, "pread"):
+        from mist.data_loading import zarr_local
+
+        zarr_local.clear_cache()
+        zarr_local.MAX_OPEN_FILES = settings["max_open_files"]
+        zarr_local.MAX_INDEX_BYTES = settings["index_cache_mb"] * 1024 * 1024
+    _runtime_settings = dict(settings)
 
 
 def _open_zarr(path: str) -> Any:
@@ -96,8 +118,8 @@ def read_case_patch(arrays: Sequence[Any], selection: tuple[slice, ...]) -> list
     global _read_pool, _read_pool_pid
     if len(arrays) == 1:
         return [np.asarray(arrays[0][selection])]
-    if _read_pool_pid != os.getpid():
-        _read_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="mist-zarr")
+    if _read_pool is None or _read_pool_pid != os.getpid():
+        _read_pool = ThreadPoolExecutor(max_workers=_read_threads, thread_name_prefix="mist-zarr")
         _read_pool_pid = os.getpid()
     futures = [_read_pool.submit(array.__getitem__, selection) for array in arrays]
     return [np.asarray(future.result()) for future in futures]

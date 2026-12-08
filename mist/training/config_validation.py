@@ -44,6 +44,8 @@ _TRANSFORMS = (
 # A string here would count as true, even "false".
 _BOOLEANS = frozenset(
     {
+        "preprocessing.zarr.shards",
+        "training.hardware.zarr.local_cache",
         "preprocessing.skip",
         "preprocessing.compute_dtms",
         "preprocessing.normalize_dtms",
@@ -56,6 +58,10 @@ _BOOLEANS = frozenset(
 
 _INTEGERS = frozenset(
     {
+        "training.hardware.zarr.read_threads",
+        "training.hardware.zarr.max_open_files",
+        "training.hardware.zarr.index_cache_mb",
+        "training.hardware.zarr.prefetch_factor",
         "training.seed",
         "training.nfolds",
         "training.validate_every",

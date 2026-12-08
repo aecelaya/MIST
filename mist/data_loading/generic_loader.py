@@ -484,7 +484,9 @@ class _PatchTrainingDataset(Dataset):
         oversampling: float | None,
         extract_patches: bool,
         patch_margin: tuple[int, int, int] = (0, 0, 0),
+        zarr_settings: dict[str, Any] | None = None,
     ):
+        self._zarr_settings = zarr_settings
         self._image_paths = image_paths
         self._label_paths = label_paths
         self._dtm_paths = dtm_paths
@@ -513,6 +515,8 @@ class _PatchTrainingDataset(Dataset):
         return self._foreground_cache[index]
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        if self._zarr_settings is not None:
+            array_sources.configure(self._zarr_settings)
         image = _load_case(self._image_paths[index])
         label = _load_case(self._label_paths[index])
         dtm = _load_case(self._dtm_paths[index]) if self._dtm_paths else None
@@ -704,6 +708,7 @@ def get_training_dataset(
     world_size: int,
     extract_patches: bool = True,
     patch_margin: tuple[int, int, int] = (0, 0, 0),
+    zarr_settings: dict[str, Any] | None = None,
 ) -> GenericIterator:
     """Build the training iterator of foreground-oversampled patches.
 
@@ -748,6 +753,7 @@ def get_training_dataset(
         oversampling=oversampling,
         extract_patches=extract_patches,
         patch_margin=patch_margin,
+        zarr_settings=zarr_settings,
     )
     shuffle_generator = torch.Generator().manual_seed(seed + rank)
     data_loader = DataLoader(
@@ -758,7 +764,8 @@ def get_training_dataset(
         num_workers=num_workers,
         multiprocessing_context=_multiprocessing_context(num_workers),
         pin_memory=_pin_memory(),
-        prefetch_factor=_prefetch_factor(num_workers),
+        prefetch_factor=(zarr_settings["prefetch_factor"] if zarr_settings and num_workers > 0
+                         else _prefetch_factor(num_workers)),
     )
     return GenericIterator(data_loader, device=_target_device(rank), endless=True)
 

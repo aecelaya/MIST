@@ -71,7 +71,7 @@ def test_run_all_accepts_zarr_and_passes_it_to_both_stages(monkeypatch):
     assert calls["pre"][calls["pre"].index("--zarr-chunks") + 1 :][:3] == ["8", "8", "4"]
     assert calls["train"][calls["train"].index("--zarr") + 1] == "s3://b/z"
     assert "--numpy" not in calls["pre"] + calls["train"]
-    assert "--zarr-shards" in calls["pre"]
+    assert "--zarr-shards" not in calls["pre"]
     calls.clear()
     run_all.run_all_entry(
         ["--data", "d", "--results", "r", "--zarr", "z", "--zarr-shards", "false"]

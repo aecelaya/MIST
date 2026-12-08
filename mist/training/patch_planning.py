@@ -493,7 +493,7 @@ def check_plan_fits(config: dict[str, Any], patch_was_set: bool = False) -> None
         patch_was_set: Whether the patch size was set by hand for this run.
     """
     planning = config.get("planning")
-    if not planning:
+    if not planning or "gpu_memory_gb" not in planning:
         return
     memory, _ = detect_gpu_memory_bytes()
     if memory is None:
