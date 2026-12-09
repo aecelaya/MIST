@@ -49,6 +49,17 @@ def test_training_summary_rows_saved_model_final():
     assert values["Saved model"] == "final epoch (held-out fold validated every epoch)"
 
 
+def test_training_summary_rows_saved_model_final_with_a_cap():
+    """A cap on held-out validation cases is reported."""
+    config = _summary_config()
+    config["training"]["max_val_cases"] = 20
+    config["training"]["validate_every"] = 25
+    values = dict(tu.training_summary_rows(config, 1000, world_size=1))
+    assert (
+        values["Saved model"] == "final epoch (up to 20 held-out cases validated every 25 epochs)"
+    )
+
+
 def test_training_summary_rows_saved_model_best():
     """With a validation split, the best smoothed model is reported."""
     config = _summary_config()

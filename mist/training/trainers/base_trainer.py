@@ -276,6 +276,10 @@ class BaseTrainer(ABC):
         if getattr(self.mist_args, "validate_every", None) is not None:
             self.config["training"]["validate_every"] = int(self.mist_args.validate_every)
 
+        # Overwrite the cap on held-out validation cases if specified.
+        if getattr(self.mist_args, "max_val_cases", None) is not None:
+            self.config["training"]["max_val_cases"] = int(self.mist_args.max_val_cases)
+
         # Resolve AMP against the current hardware. BF16 autocast is only
         # hardware-accelerated on Ampere or newer GPUs; downgrade to FP32 on
         # pre-Ampere/CPU. Resolving here (once, in the parent process) persists
@@ -677,6 +681,9 @@ class BaseTrainer(ABC):
                         "val_percent 0.0 to use the final-epoch model."
                     )
 
+            else:
+                val_images, val_labels = self._capped_validation_cases(fold, val_images, val_labels)
+
             # Sanity check the fold data.
             training_utils.sanity_check_fold_data(
                 fold=fold,
@@ -697,6 +704,28 @@ class BaseTrainer(ABC):
                 training["min_steps_per_epoch"],
                 math.ceil(len(train_images) / max(1, self.batch_size)),
             )
+
+    def _capped_validation_cases(
+        self, fold: int, val_images: list[str], val_labels: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Keep at most training.max_val_cases held-out cases for validation.
+
+        Without a validation split, validation only tracks the held-out fold and
+        never chooses the model, and on large datasets scoring every held-out
+        case with sliding-window inference can take longer than training. The
+        cases kept are chosen from training.seed and the fold, so every
+        validation scores the same ones. test_on_fold still predicts every
+        held-out case. At least one case per GPU is kept.
+        """
+        cap = self.config["training"].get("max_val_cases")
+        if cap is None:
+            return val_images, val_labels
+        cap = max(int(cap), self.config["training"]["hardware"].get("num_gpus") or 1)
+        if len(val_images) <= cap:
+            return val_images, val_labels
+        seed = self.config["training"]["seed"] + fold
+        keep = sorted(random.Random(seed).sample(range(len(val_images)), cap))
+        return [val_images[i] for i in keep], [val_labels[i] for i in keep]
 
     def _build_model(self) -> nn.Module:
         """Construct the model from the configuration (before device placement).
@@ -1220,9 +1249,13 @@ class BaseTrainer(ABC):
             if use_ddp:
                 dist.barrier()
 
-            # Validate every `validate_every` epochs and always on the last
-            # epoch, so the curve ends on the model that training finishes with.
-            run_validation = (epoch + 1) % validate_every == 0 or epoch == last_epoch
+            # Validate every `validate_every` epochs. With a validation split,
+            # always validate the last epoch too, since it can be the best model.
+            # Without one, skip the last epoch: test_on_fold predicts every
+            # held-out case right after training.
+            run_validation = ((epoch + 1) % validate_every == 0 or epoch == last_epoch) and (
+                select_best or epoch != last_epoch
+            )
 
             # Run the validation steps for this epoch. Rank 0 shows a progress
             # bar and tracks the loss; other ranks run silently.

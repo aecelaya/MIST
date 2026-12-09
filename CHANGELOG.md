@@ -26,6 +26,16 @@ All notable changes to MIST are listed here, newest first. MIST follows
 - `examples/benchmark_data_formats.py` times the training data loader on both
   formats.
 
+### Changed
+
+- **Faster validation without a validation split.** With `val_percent` 0,
+  validation during training scores at most `max_val_cases` held-out cases (20
+  for new configs, set with `--max-val-cases`), the same ones every time, and no
+  longer runs on the last epoch, which `test_on_fold` repeats. On KiTS, with
+  about 100 held-out cases per fold, each validation scores 20. The saved model
+  and the final predictions don't change. Configs without `max_val_cases`
+  validate every held-out case, as before.
+
 ## 3.0.1 — 2026-12-03
 
 A patch release that fixes the experimental surface Dice dilation losses.

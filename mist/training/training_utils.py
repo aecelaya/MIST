@@ -68,7 +68,9 @@ def _saved_model_description(training: dict[str, Any]) -> str:
             f"best smoothed validation loss ({training['val_percent'] * 100:g}% "
             f"of training cases, validated {every})"
         )
-    return f"final epoch (held-out fold validated {every})"
+    cap = training.get("max_val_cases")
+    cases = "held-out fold" if cap is None else f"up to {cap} held-out cases"
+    return f"final epoch ({cases} validated {every})"
 
 
 class RunningMean:

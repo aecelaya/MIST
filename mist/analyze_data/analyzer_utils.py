@@ -345,6 +345,10 @@ def build_base_config() -> dict[str, Any]:
             # it every epoch can dominate training time on large datasets. Configs
             # from before this default keep validating as they did.
             "validate_every": 25,
+            # Without a validation split, validation only tracks the held-out fold,
+            # so it uses at most this many of its cases, the same ones every time.
+            # null validates every held-out case, as configs from before this did.
+            "max_val_cases": 20,
             "epochs": 1000,
             "min_steps_per_epoch": 250,
             "batch_size_per_gpu": "auto",

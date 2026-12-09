@@ -37,7 +37,7 @@ It also passes on these flags from the three commands below: `--nfolds`,
 `--model`, `--patch-size`, `--loss`, `--composite-loss-weighting`, `--epochs`,
 `--warmup-epochs`, `--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`,
 `--optimizer`, `--l2-penalty`, `--folds`, `--num-workers-evaluate`,
-`--val-percent`, `--validate-every`, `--pretrained-weights`,
+`--val-percent`, `--validate-every`, `--max-val-cases`, `--pretrained-weights`,
 `--pretrained-config`, `--input-channel-strategy`, and `--overwrite`.
 
 `mist_run_all` doesn't accept `--resume`, because it reruns the analysis. To
@@ -264,8 +264,13 @@ config says. This command has the following arguments:
   final-epoch model is saved. See
   [Custom cross validation](advanced_topics.md#custom-cross-validation) for details.
   _(default: `0.0`)_
-- `--validate-every`: Run validation every N epochs. Validation always runs on
-  the last epoch. _(default: `25` for new configs)_
+- `--validate-every`: Run validation every N epochs. With `--val-percent` above
+  `0.0`, validation also runs on the last epoch. Without a validation split it
+  doesn't, since the held-out fold is predicted right after training anyway.
+  _(default: `25` for new configs)_
+- `--max-val-cases`: Without a validation split, validate on at most N cases of
+  the held-out fold, the same ones each time. The final predictions still cover
+  every held-out case. _(default: `20` for new configs)_
 - `--resume`: Resume training from the latest checkpoint. See
   [Resuming training](#resuming-training) for details.
 

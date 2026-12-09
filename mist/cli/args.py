@@ -285,7 +285,18 @@ def add_train_args(parser: ArgParser) -> None:
     g.add_argument(
         "--validate-every",
         type=positive_int,
-        help="Run validation every N epochs (always on the last epoch).",
+        help=(
+            "Run validation every N epochs. With a validation split (--val-percent "
+            "above 0) it also runs on the last epoch."
+        ),
+    )
+    g.add_argument(
+        "--max-val-cases",
+        type=positive_int,
+        help=(
+            "Without a validation split (--val-percent 0), validate on at most N "
+            "held-out cases, the same ones each time."
+        ),
     )
     g.add_argument(
         "--resume",

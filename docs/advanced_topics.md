@@ -75,6 +75,7 @@ what the patch and batch size were planned for.
     "folds": [0, 1, 2, 3, 4],
     "val_percent": 0.0,
     "validate_every": 25,
+    "max_val_cases": 20,
     "epochs": 1000,
     "min_steps_per_epoch": 250,
     "batch_size_per_gpu": "auto",
@@ -1353,11 +1354,20 @@ Another feature is the ability to adjust the train/validation/test split via the
 
 The validation loss is the soft Dice loss over the foreground classes, computed
 for each validation case with sliding-window inference. Validation runs every
-25 epochs by default and always on the last epoch; set `validate_every` (or
-`--validate-every`) to change this. Without a validation split, it only adds
-points to the validation curve, so it doesn't affect the saved model. With
-`val_percent` above 0, only epochs that run validation can be chosen as the best
-model, so use a lower value if you want to choose among more epochs.
+25 epochs by default; set `validate_every` (or `--validate-every`) to change
+this. With `val_percent` above 0, it also runs on the last epoch, and only epochs
+that run validation can be chosen as the best model, so use a lower value if you
+want to choose among more epochs.
+
+Without a validation split, validation only adds points to the validation curve
+and doesn't affect the saved model. On large datasets, scoring the whole held-out
+fold with sliding-window inference can take longer than training, so it uses at
+most `max_val_cases` (or `--max-val-cases`) held-out cases, 20 by default. They
+are chosen from `seed` and the fold, so every validation scores the same cases.
+It also skips the last epoch, because every held-out case is predicted right
+after training. Set `max_val_cases` to `null` to validate on the whole held-out
+fold. The curve tracks the held-out fold, so use it to spot a failing run, not
+to tune settings.
 
 `mist_train --val-percent` overrides this setting and saves it to
 `config.json`. `mist_run_all` passes it on to training.
