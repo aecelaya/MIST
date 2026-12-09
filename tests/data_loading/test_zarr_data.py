@@ -530,3 +530,35 @@ def test_patch_workers_read_after_parent_started_zarr_threads(both_formats, cont
         samples = batch.get("_unpadded")
         image = samples[0]["image"] if samples else batch["image"]
         assert torch.isfinite(image).all()
+
+
+def test_rewriting_a_store_in_the_same_process_reads_the_new_data(tmp_path):
+    """Cached arrays, files, and shard indexes are dropped after a rewrite."""
+    pytest.importorskip("zarr")
+    store = str(tmp_path / "store.zarr")
+    path = f"{store}/c/image"
+
+    def write(value, shape, new_store=True):
+        if new_store:
+            data_format.create_zarr_store(store, data_format.zarr_record([4, 4, 4], "cli"))
+        data_format.write_zarr_case(
+            store, "c", {"image": np.full(shape, value, np.float32)}, [4, 4, 4], {}, [1]
+        )
+
+    write(1.0, (8, 8, 8, 1))
+    first = array_sources.open_array(path)
+    assert first.shape == (8, 8, 8, 1)
+    assert float(np.asarray(first[0:2, 0:2, 0:2]).mean()) == 1.0
+
+    # A whole new store at the same path, as mist_preprocess --overwrite writes.
+    write(2.0, (10, 8, 8, 1))
+    second = array_sources.open_array(path)
+    assert second.shape == (10, 8, 8, 1)
+    np.testing.assert_array_equal(array_sources.read_all(second), 2.0)
+
+    # One case rewritten in place.
+    write(3.0, (6, 8, 8, 1), new_store=False)
+    third = array_sources.open_array(path)
+    assert third.shape == (6, 8, 8, 1)
+    np.testing.assert_array_equal(array_sources.read_all(third), 3.0)
+    assert array_sources.open_array(path) is third

@@ -187,11 +187,28 @@ def zarr_record(
     }
 
 
+# Counts Zarr writes in this process. Readers keep arrays, files, and shard
+# indexes open between reads; a write can replace them, so readers drop what
+# they hold when this changes (see mist.data_loading.array_sources).
+_write_generation = 0
+
+
+def write_generation() -> int:
+    """How many times this process has created or rewritten Zarr data."""
+    return _write_generation
+
+
+def _mark_written() -> None:
+    global _write_generation
+    _write_generation += 1
+    zarr_case_arrays.cache_clear()
+
+
 def create_zarr_store(location: str, record: dict[str, Any]) -> None:
     """Create an empty Zarr store with the given record, replacing any store there."""
     zarr = require_zarr()
     zarr.open_group(location, mode="w", attributes={RECORD_ATTRIBUTE: record})
-    zarr_case_arrays.cache_clear()
+    _mark_written()
 
 
 def zarr_store_exists(location: str) -> bool:
@@ -331,6 +348,7 @@ def write_zarr_case(
     recorded_codec = root.attrs.get(RECORD_ATTRIBUTE, {}).get("codec", CODEC)
     codec = {key: value for key, value in recorded_codec.items() if key != "name"}
     group = root.create_group(patient_id, overwrite=True)
+    _mark_written()
     try:
         for name, array in arrays.items():
             array = np.ascontiguousarray(array)

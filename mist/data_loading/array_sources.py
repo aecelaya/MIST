@@ -27,6 +27,8 @@ from mist.utils import data_format
 # Zarr arrays this process has opened, by path, and the process they belong to.
 _open_zarr_arrays: dict[str, Any] = {}
 _cache_pid: int | None = None
+# data_format.write_generation() when the cached handles were opened.
+_cache_generation = 0
 _read_pool: ThreadPoolExecutor | None = None
 _read_pool_pid: int | None = None
 _USE_LOCAL_READ_CACHE = True
@@ -68,11 +70,31 @@ def configure(settings: dict[str, Any]) -> None:
     _runtime_settings = dict(settings)
 
 
+def _drop_stale_handles() -> None:
+    """Forget open arrays and files if this process has written Zarr data since.
+
+    A store rewritten at the same path (mist_preprocess --overwrite in a
+    notebook, or a test) would otherwise keep reading the old metadata, files,
+    and shard indexes.
+    """
+    global _cache_generation
+    generation = data_format.write_generation()
+    if generation == _cache_generation:
+        return
+    _open_zarr_arrays.clear()
+    if hasattr(os, "pread"):
+        from mist.data_loading import zarr_local
+
+        zarr_local.clear_cache()
+    _cache_generation = generation
+
+
 def _open_zarr(path: str) -> Any:
     global _cache_pid
     if _cache_pid != os.getpid():
         _open_zarr_arrays.clear()
         _cache_pid = os.getpid()
+    _drop_stale_handles()
     array = _open_zarr_arrays.get(path)
     if array is None:
         zarr = data_format.require_zarr()
