@@ -14,17 +14,46 @@ All notable changes to MIST are listed here, newest first. MIST follows
   training reads only the chunks a patch overlaps. This is meant for network
   filesystems such as NFS; on local disks NumPy files stay as fast or faster.
   `STORE` can be a local path or a URL such as `s3://` or `gs://`. Install
-  with `pip install "mist-medical[zarr]"` (Zarr 3, Python 3.11 or newer). See
+  with `pip install "mist-medical[zarr]"` (Zarr 3.1.6 or newer, below 4;
+  Python 3.11 or newer). See
   [Preprocessed data formats](docs/advanced_topics.md#preprocessed-data-formats).
-- `--zarr-chunks X Y Z` sets the chunk shape. It defaults to half the patch
-  size in `config.json` if one is set, otherwise 64 voxels per axis.
-  `--zarr-shards false` stores one file per chunk instead of one shard file per
-  array.
+- `--zarr-chunks X Y Z` overrides the chunk shape. `--zarr-shards false` stores
+  one file per chunk instead of one shard file per array.
+- **Zarr storage planning.** New configs have a `preprocessing.zarr` section
+  with `chunks: "auto"`. `mist_preprocess --zarr` writes one representative
+  case and times crop reads for 32, 64, 128 and 256 voxel chunks on the
+  destination filesystem. Among layouts within 25% of the fastest, it picks the
+  one that reads the least extra data. The choice and measurements are saved
+  under `planning.storage`. URL stores use conservative chunks, configs without
+  a `zarr` section keep the earlier layout (half the patch size, or 64 voxels
+  per axis), and training never rechunks an existing store. See
+  [Zarr configuration and planning](docs/zarr_planning.md).
+- **Loader worker planning.** New configs set
+  `training.hardware.num_cpu_workers` to `"auto"`. With `--zarr` on a GPU, the
+  first `mist_train` times real training steps with 4, 8 and 12 workers per GPU
+  in a separate process, within the job's CPU and memory limits, and saves the
+  smallest count within 5% of the fastest step time. The choice is saved under
+  `planning.data_loading` with a fingerprint of the hardware, store and model,
+  and reused while they match, including on other nodes with the same GPU and
+  limits. NumPy data, CPU-only runs and failed calibrations use up to 4 workers
+  per GPU. `mist_train --num-cpu-workers N` sets the count; `--num-cpu-workers
+  auto` turns calibration on for an older config.
+- Zarr loading settings under `training.hardware.zarr`: `read_threads` (image,
+  label and DTM reads run concurrently), `local_cache`, `max_open_files`,
+  `index_cache_mb` and `prefetch_factor`. Each loader process reuses open shard
+  files and shard indexes, within these limits.
 - `mist_preprocess` records the format it wrote, and `mist_train` stops early
   with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
   NumPy data.
 - `examples/benchmark_data_formats.py` times the training data loader on both
   formats.
+
+### Fixes
+
+- **Validation no longer runs the GPU out of memory on large volumes.** The
+  validation Dice was computed on the full one-hot volume on the GPU. It is now
+  accumulated in bounded FP32 tiles on the CPU, with the same formula, so the
+  validation loss is unchanged.
 
 ### Changed
 
