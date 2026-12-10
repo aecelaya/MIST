@@ -87,6 +87,19 @@ def test_hardware_and_store_changes_invalidate_fingerprint(tmp_path):
     assert runtime.fingerprint(c, data, limits) != original
 
 
+def test_identical_nodes_share_a_fingerprint(tmp_path, monkeypatch):
+    """Same hardware under another hostname reuses the calibration."""
+    c = config()
+    data = store(tmp_path)
+    limits = {"cpus": 24, "memory_bytes": 100 * 1024**3}
+    monkeypatch.setattr("platform.node", lambda: "gpu012")
+    monkeypatch.setenv("NODE_NAME", "gpu012")
+    first = runtime.fingerprint(c, data, limits)
+    monkeypatch.setattr("platform.node", lambda: "gpu013")
+    monkeypatch.setenv("NODE_NAME", "gpu013")
+    assert runtime.fingerprint(c, data, limits) == first
+
+
 def test_failed_calibration_falls_back_without_changing_training_parameters(tmp_path, monkeypatch):
     c = config()
     original = copy.deepcopy(c)

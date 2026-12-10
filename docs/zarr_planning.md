@@ -86,7 +86,9 @@ Candidates default to 4, 8 and 12 workers, bounded by CPU affinity, cgroup CPU
 quota, GPU count, and a prefetched-crop budget of one quarter of the actual RAM
 limit. Configuration controls are under `training.hardware.zarr.planning`.
 Measurements and the resource/store/model fingerprint are saved under
-`planning.data_loading`. Matching measured plans are reused. Changing hardware,
+`planning.data_loading`. Matching measured plans are reused, including on another
+node with the same GPU and job limits, since the hostname is not part of the
+fingerprint. Changing hardware,
 store metadata, model, patch, precision or relevant controls triggers a new
 calibration for automatic settings. The calibration is single-GPU; resource
 quotas are divided by the training GPU count, and aggregate multi-GPU filesystem

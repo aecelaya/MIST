@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import os
-import platform
 import statistics
 import subprocess
 import sys
@@ -67,9 +66,10 @@ def fingerprint(
         )
     except OSError:
         revision = None
+    # The hardware is described by the GPU, cuDNN, and the job's CPU and memory
+    # limits, not the hostname, so identical cluster nodes share one calibration.
     payload = {
         "store_revision": revision,
-        "node": os.environ.get("NODE_NAME", os.environ.get("PROFILE_NODE_NAME", platform.node())),
         "version": PLAN_VERSION,
         "resources": limits,
         "store": data.location,
