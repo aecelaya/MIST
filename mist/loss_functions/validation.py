@@ -5,6 +5,7 @@ import itertools
 import torch
 
 from mist.loss_functions import loss_utils
+from mist.loss_functions.base import SegmentationLoss
 from mist.loss_functions.losses.dice import DiceLoss
 
 
@@ -31,6 +32,9 @@ def cpu_validation_dice(
     depth = min(spatial[0], max(1, budget // (width * height)))
     tile = (depth, height, width)
     numerator = denominator = None
+    standard_preprocessing = (
+        getattr(criterion.preprocess, "__func__", None) is SegmentationLoss.preprocess
+    )
     previous_threads = torch.get_num_threads()
     # Large thread pools spend more time coordinating these bounded tiles.
     if previous_threads > 4:
@@ -44,13 +48,16 @@ def cpu_validation_dice(
             )
             target = label[slices].detach().to(device="cpu")
             logits = prediction[slices].detach().to(device="cpu").float()
-            target, probs = criterion.preprocess(target, logits)
-            num = torch.square(target - probs).sum(
-                dim=criterion.spatial_dims_3d, dtype=torch.float64
-            )
-            den = target.square().sum(
-                dim=criterion.spatial_dims_3d, dtype=torch.float64
-            ) + probs.square().sum(dim=criterion.spatial_dims_3d, dtype=torch.float64)
+            if standard_preprocessing:
+                num, den = _default_dice_sums(target, logits, criterion.exclude_background)
+            else:
+                target, probs = criterion.preprocess(target, logits)
+                num = torch.square(target - probs).sum(
+                    dim=criterion.spatial_dims_3d, dtype=torch.float64
+                )
+                den = target.square().sum(
+                    dim=criterion.spatial_dims_3d, dtype=torch.float64
+                ) + probs.square().sum(dim=criterion.spatial_dims_3d, dtype=torch.float64)
             if numerator is None:
                 numerator, denominator = num, den
             else:
@@ -60,3 +67,31 @@ def cpu_validation_dice(
     finally:
         if previous_threads > 4:
             torch.set_num_threads(previous_threads)
+
+
+def _default_dice_sums(
+    target: torch.Tensor, logits: torch.Tensor, exclude_background: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Preserve FP32 squared-Dice terms without allocating one-hot labels.
+
+    For each voxel, non-target classes contribute p**2 to the numerator,
+    while its target class contributes (1-p)**2. Overwrite that one entry
+    in the squared-probability buffer after computing denominator sums.
+    This avoids subtracting nearly equal global sums for accurate predictions.
+    """
+    labels = target.long()
+    probs = torch.softmax(logits, dim=1)
+    squared = probs.square()
+    probability_sums = squared.sum(dim=(2, 3, 4), dtype=torch.float64)
+    target_probs = probs.gather(1, labels)
+    squared.scatter_(1, labels, (1 - target_probs).square())
+    numerator = squared.sum(dim=(2, 3, 4), dtype=torch.float64)
+    counts = torch.stack([
+        torch.bincount(batch.reshape(-1), minlength=probs.shape[1])
+        for batch in labels[:, 0]
+    ])
+    denominator = probability_sums + counts
+    if exclude_background:
+        numerator = numerator[:, 1:]
+        denominator = denominator[:, 1:]
+    return numerator, denominator
