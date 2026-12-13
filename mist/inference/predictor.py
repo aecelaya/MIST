@@ -1,10 +1,11 @@
 """Predictor class to chain together inference, TTA, and ensembling."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
 from mist.inference.ensemblers.base import AbstractEnsembler
+from mist.inference.ensemblers.mean import MeanEnsembler
 from mist.inference.inference_utils import get_default_device
 from mist.inference.inferers.base import AbstractInferer
 from mist.inference.tta.transforms import AbstractTransform
@@ -78,26 +79,32 @@ class Predictor:
             Combined prediction tensor of shape (1, C, D, H, W).
         """
         image = image.to(self.device)
-        all_predictions = []
-
         amp_context = hardware.autocast_context(self.use_amp)
-
         with amp_context:
-            for model in self.models:
-                model_predictions = []
+            return self._ensemble(self._predict_models(image))
 
-                # Apply TTA if defined.
-                for transform in self.tta_transforms:
-                    augmented_image = transform(image)
-                    prediction = self.inferer(augmented_image, model)
-                    restored = transform.inverse(prediction)
-                    # Hold results on the CPU: every flip for every fold would
-                    # otherwise stay on the GPU until they're averaged.
-                    model_predictions.append(restored.cpu())
+    def _ensemble(self, predictions: Iterable[torch.Tensor]) -> torch.Tensor:
+        """Stream the standard mean; preserve custom ensemblers' list contract."""
+        if type(self.ensembler) is MeanEnsembler:
+            return self.ensembler.combine_iter(predictions)
+        return self.ensembler(list(predictions))
 
-                # Ensembling across TTA variants for this model.
-                combined_prediction = self.ensembler(model_predictions)
-                all_predictions.append(combined_prediction)
+    def _predict_models(self, image: torch.Tensor) -> Iterator[torch.Tensor]:
+        for model in self.models:
+            yield self._ensemble(self._predict_tta(image, model))
 
-        # Final ensemble across all models.
-        return self.ensembler(all_predictions)
+    def _predict_tta(
+        self, image: torch.Tensor, model: Callable[[torch.Tensor], torch.Tensor]
+    ) -> Iterator[torch.Tensor]:
+        for transform in self.tta_transforms:
+            augmented_image = transform(image)
+            prediction = self.inferer(augmented_image, model)
+            cpu_prediction = prediction.cpu()
+            # Merely appending a CPU copy leaves these GPU locals alive during
+            # the next inference call. Drop them before yielding any result.
+            del prediction, augmented_image
+            # Inverse flips can also allocate a full-volume tensor: run on CPU.
+            restored = transform.inverse(cpu_prediction)
+            del cpu_prediction
+            yield restored
+            del restored

@@ -231,3 +231,55 @@ def test_batch_size_does_not_change_predictions():
         ]
     for result in results[1:]:
         torch.testing.assert_close(result, results[0], rtol=1e-5, atol=1e-5)
+
+
+def test_softmax_oom_uses_existing_logits_on_cpu(monkeypatch, fake_empty_cache):
+    """A post-stitch OOM must recover without repeating network inference."""
+    logits = torch.randn(1, 4, 3, 4, 5)
+    cpu_calls = []
+    inference_calls = []
+    actual_softmax = torch.nn.functional.softmax
+
+    class DeviceLogits:
+        device = torch.device("cuda")
+
+        def cpu(self):
+            cpu_calls.append(1)
+            return logits
+
+    output = DeviceLogits()
+
+    def stitched(*args, **kwargs):
+        inference_calls.append(1)
+        return output
+
+    def softmax(value, *args, **kwargs):
+        if value is output:
+            raise torch.cuda.OutOfMemoryError("full-volume softmax allocation")
+        return actual_softmax(value, *args, **kwargs)
+
+    monkeypatch.setattr("mist.inference.inferers.sliding_window.predict_with_fallback", stitched)
+    monkeypatch.setattr(torch.nn.functional, "softmax", softmax)
+    result = SlidingWindowInferer(patch_size=(2, 2, 2), device="cuda")(
+        torch.zeros(1, 1, 3, 4, 5), lambda x: x
+    )
+    torch.testing.assert_close(result, actual_softmax(logits, dim=1))
+    assert result.device.type == "cpu"
+    assert inference_calls == cpu_calls == fake_empty_cache == [1]
+
+
+def test_softmax_non_memory_error_propagates(monkeypatch):
+    """Fallback must not hide an unrelated softmax error."""
+    monkeypatch.setattr(
+        "mist.inference.inferers.sliding_window.predict_with_fallback",
+        lambda *args, **kwargs: torch.zeros(1, 2, 2, 2, 2),
+    )
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unrelated softmax failure")
+
+    monkeypatch.setattr(torch.nn.functional, "softmax", broken)
+    with pytest.raises(RuntimeError, match="unrelated softmax failure"):
+        SlidingWindowInferer(patch_size=(2, 2, 2), device="cpu")(
+            torch.zeros(1, 1, 2, 2, 2), lambda x: x
+        )

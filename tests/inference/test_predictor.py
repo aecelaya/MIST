@@ -1,5 +1,7 @@
 """Tests for the Predictor class."""
 
+import weakref
+
 import pytest
 import torch
 
@@ -334,3 +336,54 @@ def test_predictor_holds_each_flip_on_the_cpu():
     )
     predictor(torch.zeros(1, 1, 2, 2, 2))
     assert seen and set(seen) == {"cpu"}
+
+
+def test_predictor_releases_inferer_output_before_next_tta(monkeypatch):
+    """A CPU copy must not leave the previous device output alive."""
+    references = []
+
+    class LifetimeInferer:
+        def __call__(self, image, model):
+            assert all(reference() is None for reference in references)
+            output = torch.zeros_like(image)
+            references.append(weakref.ref(output))
+            return output
+
+    # Simulate the separate allocation made when transferring a CUDA result.
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda tensor: tensor.clone())
+    predictor = _make_predictor(
+        inferer=LifetimeInferer(),
+        tta_transforms=[IdentityTransform(), IdentityTransform(), IdentityTransform()],
+    )
+    predictor(torch.zeros(1, 1, 2, 2, 2))
+    assert all(reference() is None for reference in references)
+
+
+def test_predictor_mean_preserves_all_flips_and_model_averaging():
+    """Streaming must preserve the original probability-averaging semantics."""
+    from mist.inference.ensemblers.mean import MeanEnsembler
+    from mist.inference.tta.strategies import get_strategy
+
+    torch.manual_seed(12)
+    image = torch.randn(1, 1, 6, 7, 8)
+    models = [torch.nn.Conv3d(1, 3, 3, padding=1).eval() for _ in range(2)]
+
+    class ProbabilityInferer:
+        def __call__(self, image, model):
+            return model(image).softmax(1)
+
+    transforms = get_strategy("all_flips")()
+    inferer = ProbabilityInferer()
+    with torch.inference_mode():
+        expected = torch.stack([
+            torch.stack([
+                transform.inverse(inferer(transform(image), model))
+                for transform in transforms
+            ]).mean(0)
+            for model in models
+        ]).mean(0)
+        actual = _make_predictor(
+            models=models, inferer=inferer, ensembler=MeanEnsembler(),
+            tta_transforms=transforms,
+        )(image)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)

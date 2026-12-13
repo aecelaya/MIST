@@ -160,5 +160,24 @@ class SlidingWindowInferer(AbstractInferer):
         )
 
         # Apply softmax to the prediction tensor.
-        prediction = torch.nn.functional.softmax(prediction, dim=ic.SOFTMAX_AXIS)
-        return prediction
+        return _softmax_with_fallback(prediction)
+
+
+def _softmax_with_fallback(prediction: torch.Tensor) -> torch.Tensor:
+    """Reuse stitched logits on CPU if the full-volume GPU softmax cannot fit.
+
+    The sliding-window fallback only covers stitching. Its result can fit on
+    GPU even when an additional same-sized probability tensor cannot. Keep the
+    completed logits and avoid repeating network inference in that case.
+    """
+    try:
+        return torch.nn.functional.softmax(prediction, dim=ic.SOFTMAX_AXIS)
+    except torch.cuda.OutOfMemoryError:
+        if prediction.device.type != "cuda":
+            raise
+        print_warning("Ran out of GPU memory; computing this image's softmax on the CPU instead.")
+        cpu_prediction = prediction.cpu()
+    # Leave the exception handler first so its traceback releases GPU tensors.
+    del prediction
+    torch.cuda.empty_cache()
+    return torch.nn.functional.softmax(cpu_prediction, dim=ic.SOFTMAX_AXIS)
