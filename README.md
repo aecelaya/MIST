@@ -23,21 +23,21 @@ a configuration file for when you need more control.
 
 ## Installation
 
+We recommend installing MIST with Zarr support (Python 3.11+):
+
 ```bash
-pip install mist-medical
+pip install "mist-medical[zarr]"
 ```
+
+Zarr stores preprocessed data compressed: in our tests it trains as fast as
+NumPy and takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr).
+On Python 3.10, use `pip install mist-medical` and NumPy storage.
 
 This works on CPUs and NVIDIA GPUs. For AMD GPUs, install a ROCm build of
 PyTorch first (see [Accelerator support](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#accelerator-support-nvidia-amd-rocm-cpu)).
-Docker: `docker pull mistmedical/mist:latest`. Upgrading from 2.x? See
-[Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
-
-We recommend Zarr storage for preprocessed data (Python 3.11+):
-`pip install "mist-medical[zarr]"`. In our tests it trains as fast as NumPy and
-takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). NumPy
-remains supported. See
-[Upgrading to 3.1](docs/upgrading_3_1.md) for storage/loader planning and corrected
-prediction restoration.
+Docker: `docker pull mistmedical/mist:latest` (includes Zarr). Upgrading? See
+[Upgrading to 3.1](https://mist-medical.readthedocs.io/en/latest/upgrading_3_1/)
+or, from 2.x, [Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ prediction restoration.
 
 ```bash
 mist_run_all --data dataset.json \
-             --numpy /path/to/numpy \
+             --zarr /path/to/data.zarr \
              --results /path/to/results
 ```
 

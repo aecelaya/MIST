@@ -17,20 +17,21 @@ a configuration file for when you need more control.
 
 ## Installation
 
+We recommend installing MIST with Zarr support (Python 3.11+):
+
 ```console
-pip install mist-medical
+pip install "mist-medical[zarr]"
 ```
+
+Zarr stores preprocessed data compressed: in our tests it trains as fast as
+NumPy and takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr).
+On Python 3.10, use `pip install mist-medical` and NumPy storage.
 
 This runs the whole pipeline on CPUs and NVIDIA GPUs. AMD GPUs need a ROCm
 build of PyTorch first, and NVIDIA GPUs with PyTorch 2.9 need a newer cuDNN for
 fast mixed precision. [Getting started](getting_started.md) covers both.
-Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
-
-We recommend Zarr storage for preprocessed data (Python 3.11+):
-`pip install "mist-medical[zarr]"`. In our tests it trains as fast as NumPy and
-takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). NumPy
-storage remains supported. See [Upgrading to 3.1](upgrading_3_1.md) for the
-changes from 3.0.1 and how to preserve existing configurations and models.
+Upgrading? See [Upgrading to 3.1](upgrading_3_1.md) or, from MIST 2.x,
+[Upgrading to 3.0](upgrading.md).
 
 ## Key Features
 

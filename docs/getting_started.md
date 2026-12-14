@@ -13,25 +13,18 @@ Getting Started
 MIST runs every step, training included, on a CPU, an NVIDIA GPU, or an AMD
 ROCm GPU. A GPU is optional but makes training far faster. On a CPU, use a
 smaller patch, batch size, and number of epochs. You also need enough RAM to
-hold your 3D images. The base package supports Python 3.10 or newer; the optional
-Zarr backend requires Python 3.11 or newer and Zarr `>=3.1.6,<4`.
+hold your 3D images. MIST supports Python 3.10 or newer; the recommended Zarr
+support needs Python 3.11 or newer.
 
 ## Install
 
-### Default
+### Recommended: with Zarr
 
-Runs the full pipeline, including training, on any machine. This includes
-laptops, Linux workstations, HPC nodes, etc.
-
-```console
-pip install mist-medical
-```
-
-### Zarr support (recommended)
-
-To save preprocessed data in a Zarr store (`--zarr`) instead of NumPy files,
-install the `zarr` extra. It needs Python 3.11 or newer. In our tests Zarr
-trains as fast as NumPy and takes about 8x less disk:
+Runs the full pipeline, including training, on any machine (laptops, Linux
+workstations, HPC nodes), and lets you store preprocessed data in a compressed
+Zarr store with `--zarr`. In our tests Zarr trains as fast as NumPy and takes
+about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). Needs Python
+3.11 or newer:
 
 ```console
 pip install "mist-medical[zarr]"
@@ -40,9 +33,17 @@ pip install "mist-medical[zarr]"
 For stores on S3 or Google Cloud Storage, also install `s3fs` or `gcsfs`. See
 [Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
 
+### Without Zarr
+
+On Python 3.10, or to store preprocessed data only as NumPy files (`--numpy`):
+
+```console
+pip install mist-medical
+```
+
 ### NVIDIA GPU
 
-Use the same command as for CPU. With PyTorch 2.9, also upgrade cuDNN:
+Use the same command as above. With PyTorch 2.9, also upgrade cuDNN:
 
 !!! warning "PyTorch 2.9 and cuDNN"
 
@@ -71,11 +72,11 @@ Use the same command as for CPU. With PyTorch 2.9, also upgrade cuDNN:
 PyPI's default `torch` wheel has no ROCm support, so install a ROCm-enabled
 PyTorch build _first_ — matching your machine's installed ROCm version, which
 you can check with `cat /opt/rocm/.info/version` — then install MIST on top of
-it. No install extra is needed:
+it. No GPU-specific extra is needed:
 
 ```console
 pip install torch --index-url https://download.pytorch.org/whl/rocm6.4
-pip install mist-medical
+pip install "mist-medical[zarr]"
 ```
 
 Swap `rocm6.4` for whichever ROCm release matches your driver (see the
@@ -100,9 +101,7 @@ install the ROCm PyTorch wheel first, as above:
 ```console
 git clone https://github.com/mist-medical/MIST.git
 cd MIST
-pip install -e .          # CPU, NVIDIA, or AMD ROCm
-# With Zarr support on Python 3.11+:
-pip install -e ".[zarr]"
+pip install -e ".[zarr]"   # CPU, NVIDIA, or AMD ROCm; on Python 3.10: pip install -e .
 ```
 
 ## Data Format
