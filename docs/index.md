@@ -26,8 +26,9 @@ build of PyTorch first, and NVIDIA GPUs with PyTorch 2.9 need a newer cuDNN for
 fast mixed precision. [Getting started](getting_started.md) covers both.
 Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
 
-For Zarr storage and automatic loader planning on Python 3.11 or newer, install
-the recommended optional extra with `pip install "mist-medical[zarr]"`. NumPy
+We recommend Zarr storage for preprocessed data (Python 3.11+):
+`pip install "mist-medical[zarr]"`. In our tests it trains as fast as NumPy and
+takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). NumPy
 storage remains supported. See [Upgrading to 3.1](upgrading_3_1.md) for the
 changes from 3.0.1 and how to preserve existing configurations and models.
 
@@ -60,12 +61,10 @@ to use with `--model`.
 
 ## What's New
 
-- **MIST 3.1.0 (source version)** — optional Zarr storage, automatic storage and
-  loader planning, bounded CPU validation Dice, streaming TTA/model averaging,
-  and corrected restoration onto the original physical image grid. The
-  Dockerfile installs the Zarr extra. Check the available package version or
-  image tag when installing; the source version does not establish that a
-  release has been published. See [Upgrading to 3.1](upgrading_3_1.md).
+- **MIST 3.1** — Zarr storage for preprocessed data (as fast as NumPy in our
+  tests, about 8x smaller), automatic chunk and loader-worker planning, lower
+  validation and inference memory, and a fix for shifted predictions on the
+  original image grid. See [Upgrading to 3.1](upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and

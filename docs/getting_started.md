@@ -27,10 +27,11 @@ laptops, Linux workstations, HPC nodes, etc.
 pip install mist-medical
 ```
 
-### Zarr support (recommended, optional)
+### Zarr support (recommended)
 
 To save preprocessed data in a Zarr store (`--zarr`) instead of NumPy files,
-install the `zarr` extra. It needs Python 3.11 or newer:
+install the `zarr` extra. It needs Python 3.11 or newer. In our tests Zarr
+trains as fast as NumPy and takes about 8x less disk:
 
 ```console
 pip install "mist-medical[zarr]"

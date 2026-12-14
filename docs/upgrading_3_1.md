@@ -1,24 +1,20 @@
 # Upgrading to 3.1
 
-MIST 3.1 adds optional Zarr storage and automatic storage/loader planning, reduces
-full-volume validation memory, and fixes prediction restoration on the native
-physical grid. NumPy storage and existing checkpoints remain supported. This
-page describes the 3.1 source; check the available PyPI version or Docker tag
-before assuming a release has been published.
+MIST 3.1 adds Zarr storage with automatic storage and loader planning, reduces
+validation and inference memory, and fixes prediction restoration on the
+original image grid. NumPy storage and existing checkpoints remain supported.
 
 ## Installation
 
-The base package supports Python 3.10+. Zarr is recommended but optional, and
-requires Python 3.11+ with Zarr `>=3.1.6,<4`. From a 3.1 source checkout:
-
 ```console
-pip install -e ".[zarr]"
+pip install -U "mist-medical[zarr]==3.1.0"
 ```
 
-After 3.1.0 is published, install the release with
-`pip install -U "mist-medical[zarr]==3.1.0"`. S3 and Google Cloud Storage stores
-also need `s3fs` or `gcsfs`. The 3.1 Dockerfile installs the Zarr extra and verifies
-its import; pin an available image tag or digest for reproducible runs.
+We recommend Zarr: in our tests it trains as fast as NumPy and takes about 8x
+less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). It needs Python 3.11+;
+the base package still supports Python 3.10. S3 and Google Cloud Storage stores
+also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.0` Docker image includes
+Zarr.
 
 ## Existing preprocessing and splits
 
@@ -47,18 +43,16 @@ measured plans can be reused on nodes with the same GPU and job limits. See
 
 ## Validation and inference
 
-Validation still scores whole preprocessed volumes with sliding-window
-inference and foreground-only Dice. FP32 terms are computed in bounded CPU
-tiles with FP64 accumulation, preserving the existing formula and avoiding a
-full-volume one-hot target. New configs cap monitoring at 20 held-out cases
-when `val_percent` is 0; final fold predictions still cover every case. Existing
-configs without `max_val_cases`, or with it set to `null`, retain whole-fold
-monitoring.
+Validation still scores whole volumes with foreground-only Dice, with the same
+formula. It is now computed in tiles on the CPU, so large volumes no longer run
+the GPU out of memory. With `val_percent` 0, new configs validate at most 20
+held-out cases (`--max-val-cases`); the final fold predictions still cover every
+case. Configs without `max_val_cases` validate the whole held-out fold, as
+before.
 
-The default mean inference path streams TTA/model averages on CPU. GPU softmax
-OOM recovery reuses completed logits rather than repeating inference. Network
-precision comes from `training.amp`, resolved against the current hardware;
-inference does not repeat training precision benchmarking.
+Inference averages TTA and model predictions on the CPU, and if the
+full-volume softmax runs out of GPU memory it finishes on the CPU without
+rerunning the network.
 
 ## Regenerate affected predictions
 

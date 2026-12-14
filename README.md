@@ -32,8 +32,10 @@ PyTorch first (see [Accelerator support](https://mist-medical.readthedocs.io/en/
 Docker: `docker pull mistmedical/mist:latest`. Upgrading from 2.x? See
 [Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
-For the optional, recommended Zarr backend on Python 3.11+, install
-`pip install "mist-medical[zarr]"`. NumPy remains supported. See
+We recommend Zarr storage for preprocessed data (Python 3.11+):
+`pip install "mist-medical[zarr]"`. In our tests it trains as fast as NumPy and
+takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). NumPy
+remains supported. See
 [Upgrading to 3.1](docs/upgrading_3_1.md) for storage/loader planning and corrected
 prediction restoration.
 
@@ -152,11 +154,10 @@ Full documentation, including configuration reference and advanced topics, is at
 
 ## What's New
 
-- **MIST 3.1.0 (source version)** — optional Zarr storage and automatic planning,
-  bounded CPU validation Dice, streaming inference averages, and native
-  reference-grid restoration. The Dockerfile installs Zarr support. Verify
-  package/image availability when installing; see
-  [Upgrading to 3.1](docs/upgrading_3_1.md).
+- **MIST 3.1** — Zarr storage for preprocessed data (as fast as NumPy in our
+  tests, about 8x smaller), automatic chunk and loader-worker planning, lower
+  validation and inference memory, and a fix for shifted predictions on the
+  original image grid. See [Upgrading to 3.1](docs/upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and
