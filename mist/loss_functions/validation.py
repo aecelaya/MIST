@@ -86,10 +86,9 @@ def _default_dice_sums(
     target_probs = probs.gather(1, labels)
     squared.scatter_(1, labels, (1 - target_probs).square())
     numerator = squared.sum(dim=(2, 3, 4), dtype=torch.float64)
-    counts = torch.stack([
-        torch.bincount(batch.reshape(-1), minlength=probs.shape[1])
-        for batch in labels[:, 0]
-    ])
+    counts = torch.stack(
+        [torch.bincount(batch.reshape(-1), minlength=probs.shape[1]) for batch in labels[:, 0]]
+    )
     denominator = probability_sums + counts
     if exclude_background:
         numerator = numerator[:, 1:]

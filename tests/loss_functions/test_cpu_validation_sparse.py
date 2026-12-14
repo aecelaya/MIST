@@ -41,8 +41,10 @@ def test_default_validation_does_not_allocate_one_hot(monkeypatch):
 
     monkeypatch.setattr(loss_utils, "get_one_hot", forbidden)
     result = cpu_validation_dice(
-        DiceLoss(exclude_background=True), torch.zeros(1, 1, 5, 7, 9),
-        torch.zeros(1, 4, 5, 7, 9), max_elements=128,
+        DiceLoss(exclude_background=True),
+        torch.zeros(1, 1, 5, 7, 9),
+        torch.zeros(1, 4, 5, 7, 9),
+        max_elements=128,
     )
     assert torch.isfinite(result)
 
@@ -73,7 +75,8 @@ def test_invalid_class_indices_restore_cpu_threads(invalid_label):
     try:
         with pytest.raises(RuntimeError):
             cpu_validation_dice(
-                DiceLoss(), torch.full((1, 1, 2, 2, 2), invalid_label),
+                DiceLoss(),
+                torch.full((1, 1, 2, 2, 2), invalid_label),
                 torch.zeros(1, 4, 2, 2, 2),
             )
         assert torch.get_num_threads() == 8

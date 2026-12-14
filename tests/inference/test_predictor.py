@@ -375,15 +375,21 @@ def test_predictor_mean_preserves_all_flips_and_model_averaging():
     transforms = get_strategy("all_flips")()
     inferer = ProbabilityInferer()
     with torch.inference_mode():
-        expected = torch.stack([
-            torch.stack([
-                transform.inverse(inferer(transform(image), model))
-                for transform in transforms
-            ]).mean(0)
-            for model in models
-        ]).mean(0)
+        expected = torch.stack(
+            [
+                torch.stack(
+                    [
+                        transform.inverse(inferer(transform(image), model))
+                        for transform in transforms
+                    ]
+                ).mean(0)
+                for model in models
+            ]
+        ).mean(0)
         actual = _make_predictor(
-            models=models, inferer=inferer, ensembler=MeanEnsembler(),
+            models=models,
+            inferer=inferer,
+            ensembler=MeanEnsembler(),
             tta_transforms=transforms,
         )(image)
     torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
