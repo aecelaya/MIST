@@ -39,7 +39,7 @@ from mist.training.lr_schedulers.lr_scheduler_registry import get_lr_scheduler
 from mist.training.optimizers.optimizer_registry import get_optimizer
 from mist.training.planning_constants import PlanningConstants
 from mist.training.trainers.trainer_constants import TrainerConstants
-from mist.utils import hardware, io, progress_bar
+from mist.utils import data_format, hardware, io, progress_bar, zarr_config
 from mist.utils.console import (
     console,
     print_error,
@@ -57,7 +57,10 @@ class BaseTrainer(ABC):
         """Initialize the trainer class."""
         self.mist_args = mist_args
         self.results_dir = Path(self.mist_args.results).expanduser().resolve()
-        self.numpy_dir = Path(self.mist_args.numpy).expanduser().resolve()
+        # Preprocessed data, from --numpy or --zarr. numpy_dir is kept for NumPy
+        # data, and None for a Zarr store.
+        self.data = data_format.from_args(self.mist_args)
+        self.numpy_dir = Path(self.data.location) if self.data.format == data_format.NUMPY else None
         self.models_dir = self.results_dir / "models"
         self.logs_dir = self.results_dir / "logs"
         self.checkpoints_dir = self.results_dir / "checkpoints"
@@ -74,8 +77,9 @@ class BaseTrainer(ABC):
         # spawned training processes don't rerun __init__.
         for problem in config_validation.find_config_problems(self.config):
             print_warning(f"config.json: {problem}")
-        for problem in training_utils.preprocessed_data_problems(self.numpy_dir):
-            print_warning(problem)
+        if self.numpy_dir is not None:
+            for problem in training_utils.preprocessed_data_problems(self.numpy_dir):
+                print_warning(problem)
         slow_half_precision = hardware.slow_half_precision_warning()
         if slow_half_precision is not None:
             print_warning(slow_half_precision)
@@ -107,6 +111,15 @@ class BaseTrainer(ABC):
 
         # Prepare folds.
         self._setup_folds()
+        from mist.training import data_loading_planning
+
+        first_fold = self.config["training"].get("folds")
+        fold = first_fold[0] if first_fold else 0
+        data_loading_planning.resolve_runtime(
+            self.config, self.data, getattr(self, "folds", {}).get(fold, {})
+        )
+        zarr_config.record_runtime(self.config, self.data)
+        io.write_json_file(self.config_json, self.config)
 
         # Set up validation loss.
         self.validation_loss = DiceLoss(exclude_background=True)
@@ -263,6 +276,10 @@ class BaseTrainer(ABC):
         if getattr(self.mist_args, "validate_every", None) is not None:
             self.config["training"]["validate_every"] = int(self.mist_args.validate_every)
 
+        # Overwrite the cap on held-out validation cases if specified.
+        if getattr(self.mist_args, "max_val_cases", None) is not None:
+            self.config["training"]["max_val_cases"] = int(self.mist_args.max_val_cases)
+
         # Resolve AMP against the current hardware. BF16 autocast is only
         # hardware-accelerated on Ampere or newer GPUs; downgrade to FP32 on
         # pre-Ampere/CPU. Resolving here (once, in the parent process) persists
@@ -279,6 +296,11 @@ class BaseTrainer(ABC):
         # for the same reason as AMP -- the analyze-time machine that wrote
         # the original config may differ from the train-time machine.
         hw = self.config["training"]["hardware"]
+        workers = getattr(self.mist_args, "num_cpu_workers", None)
+        if workers is not None:
+            hw["num_cpu_workers"] = workers
+            if workers != "auto":
+                self.config.get("planning", {}).get("data_loading", {})["workers_auto"] = False
         hw["communication_backend"] = hardware.resolve_communication_backend(
             hw["communication_backend"]
         )
@@ -426,7 +448,7 @@ class BaseTrainer(ABC):
         again, since which is faster can depend on the network.
         """
         planning = self.config.get("planning")
-        if not planning:
+        if not planning or "architecture" not in planning:
             return
         architecture = self.config["model"]["architecture"]
         if canonical_architecture(planning["architecture"]) == canonical_architecture(architecture):
@@ -509,16 +531,20 @@ class BaseTrainer(ABC):
         spatial["patch_size"] = plan.patch_size
         training["batch_size_per_gpu"] = plan.batch_size_per_gpu
 
-        self.config["planning"] = {
-            "architecture": architecture,
-            "patch_size": plan.patch_size,
-            "batch_size_per_gpu": plan.batch_size_per_gpu,
-            "gpu_memory_gb": round(planned_for / gib, 1),
-            "memory_budget_gb": budget_gb,
-            "amp": training["amp"] if training["amp"] == hardware.FP16 else bool(training["amp"]),
-            "amp_auto": amp_auto,
-            "estimated_gpu_memory_gb": round(plan.estimated_bytes / gib, 1),
-        }
+        self.config.setdefault("planning", {}).update(
+            {
+                "architecture": architecture,
+                "patch_size": plan.patch_size,
+                "batch_size_per_gpu": plan.batch_size_per_gpu,
+                "gpu_memory_gb": round(planned_for / gib, 1),
+                "memory_budget_gb": budget_gb,
+                "amp": training["amp"]
+                if training["amp"] == hardware.FP16
+                else bool(training["amp"]),
+                "amp_auto": amp_auto,
+                "estimated_gpu_memory_gb": round(plan.estimated_bytes / gib, 1),
+            }
+        )
         io.write_json_file(self.config_json, self.config)
         print_success(
             f"Patch {plan.patch_size}, batch size {plan.batch_size_per_gpu} per GPU, about "
@@ -612,33 +638,18 @@ class BaseTrainer(ABC):
             test_ids = list(self.paths.loc[self.paths["fold"] == fold]["id"])
 
             # Get list of training images and labels.
-            train_images = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "images",
-                patient_ids=train_ids,
-            )
-            train_labels = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "labels",
-                patient_ids=train_ids,
-            )
+            train_images = training_utils.get_data_paths(self.data, data_format.IMAGE, train_ids)
+            train_labels = training_utils.get_data_paths(self.data, data_format.LABEL, train_ids)
 
             # Get list of validation images and labels.
-            val_images = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "images",
-                patient_ids=test_ids,
-            )
-            val_labels = training_utils.get_npy_paths(
-                data_dir=self.numpy_dir / "labels",
-                patient_ids=test_ids,
-            )
+            val_images = training_utils.get_data_paths(self.data, data_format.IMAGE, test_ids)
+            val_labels = training_utils.get_data_paths(self.data, data_format.LABEL, test_ids)
 
             # If we are using distance transform maps, get the list of training
             # distance transform maps.
             train_dtms = None
             if self._use_dtms():
-                train_dtms = training_utils.get_npy_paths(
-                    data_dir=self.numpy_dir / "dtms",
-                    patient_ids=train_ids,
-                )
+                train_dtms = training_utils.get_data_paths(self.data, data_format.DTM, train_ids)
 
             # Split training data into training and validation sets if the
             # validation percentage is greater than zero. The idea here is to
@@ -670,6 +681,9 @@ class BaseTrainer(ABC):
                         "val_percent 0.0 to use the final-epoch model."
                     )
 
+            else:
+                val_images, val_labels = self._capped_validation_cases(fold, val_images, val_labels)
+
             # Sanity check the fold data.
             training_utils.sanity_check_fold_data(
                 fold=fold,
@@ -690,6 +704,28 @@ class BaseTrainer(ABC):
                 training["min_steps_per_epoch"],
                 math.ceil(len(train_images) / max(1, self.batch_size)),
             )
+
+    def _capped_validation_cases(
+        self, fold: int, val_images: list[str], val_labels: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Keep at most training.max_val_cases held-out cases for validation.
+
+        Without a validation split, validation only tracks the held-out fold and
+        never chooses the model, and on large datasets scoring every held-out
+        case with sliding-window inference can take longer than training. The
+        cases kept are chosen from training.seed and the fold, so every
+        validation scores the same ones. test_on_fold still predicts every
+        held-out case. At least one case per GPU is kept.
+        """
+        cap = self.config["training"].get("max_val_cases")
+        if cap is None:
+            return val_images, val_labels
+        cap = max(int(cap), self.config["training"]["hardware"].get("num_gpus") or 1)
+        if len(val_images) <= cap:
+            return val_images, val_labels
+        seed = self.config["training"]["seed"] + fold
+        keep = sorted(random.Random(seed).sample(range(len(val_images)), cap))
+        return [val_images[i] for i in keep], [val_labels[i] for i in keep]
 
     def _build_model(self) -> nn.Module:
         """Construct the model from the configuration (before device placement).
@@ -1213,9 +1249,13 @@ class BaseTrainer(ABC):
             if use_ddp:
                 dist.barrier()
 
-            # Validate every `validate_every` epochs and always on the last
-            # epoch, so the curve ends on the model that training finishes with.
-            run_validation = (epoch + 1) % validate_every == 0 or epoch == last_epoch
+            # Validate every `validate_every` epochs. With a validation split,
+            # always validate the last epoch too, since it can be the best model.
+            # Without one, skip the last epoch: test_on_fold predicts every
+            # held-out case right after training.
+            run_validation = ((epoch + 1) % validate_every == 0 or epoch == last_epoch) and (
+                select_best or epoch != last_epoch
+            )
 
             # Run the validation steps for this epoch. Rank 0 shows a progress
             # bar and tracks the loss; other ranks run silently.

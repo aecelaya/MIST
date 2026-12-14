@@ -3,6 +3,83 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
+## 3.1.0 — 2026-12-13
+
+Zarr storage for preprocessed data, with automatic chunk and loader-worker
+planning, plus fixes for shifted predictions and for validation and inference
+memory. Install with `pip install "mist-medical[zarr]"`.
+
+### Added
+
+- **Zarr stores for preprocessed data (recommended).** `mist_preprocess`,
+  `mist_train`, and `mist_run_all` take `--zarr STORE` as an alternative to
+  `--numpy DIR`; pass exactly one. A store holds one group per case with
+  chunked, Blosc-compressed `image`, `label`, and `dtm` arrays and the case's
+  foreground locations, so training reads only the chunks a patch overlaps. In
+  our tests Zarr trained as fast as NumPy and took about 8x less disk (KiTS:
+  255 GB as NumPy, about 30 GB as Zarr). `STORE` can be a local path or a URL
+  such as `s3://` or `gs://`. Install with `pip install "mist-medical[zarr]"`
+  (Python 3.11 or newer). See
+  [Preprocessed data formats](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#preprocessed-data-formats).
+- `--zarr-chunks X Y Z` overrides the chunk shape. `--zarr-shards false` stores
+  one file per chunk instead of one shard file per array.
+- **Zarr chunk planning.** New configs have a `preprocessing.zarr` section with
+  `chunks: "auto"`. `mist_preprocess --zarr` writes one representative case
+  and times crop reads with 32, 64, 128 and 256 voxel chunks on the destination
+  filesystem. Among layouts within 25% of the fastest, it picks the one that
+  reads the least extra data, and saves the choice and measurements under
+  `planning.storage`. URL stores use conservative chunks, configs without a
+  `zarr` section keep the earlier layout (half the patch size, or 64 voxels per
+  axis), and training never rechunks an existing store. See
+  [Zarr configuration and planning](https://mist-medical.readthedocs.io/en/latest/zarr_planning/).
+- **Loader worker planning.** New configs set
+  `training.hardware.num_cpu_workers` to `"auto"`. With `--zarr` on a GPU, the
+  first `mist_train` times real training steps with 4, 8 and 12 workers per GPU
+  within the job's CPU and memory limits, and keeps the smallest count within 5%
+  of the fastest. The choice is saved under `planning.data_loading` and reused
+  while the hardware, store and model match, including on other nodes with the
+  same GPU and limits. NumPy data, CPU-only runs and failed calibrations use up
+  to 4 workers per GPU. `mist_train --num-cpu-workers N|auto` overrides the
+  config.
+- Zarr read settings under `training.hardware.zarr`: `read_threads`,
+  `local_cache`, `max_open_files`, `index_cache_mb` and `prefetch_factor`.
+- `mist_preprocess` records the format it wrote, and `mist_train` stops early
+  with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
+  NumPy data.
+
+### Fixes
+
+- **Shifted predictions on the original image grid.** Restoring predictions
+  could offset them after flips and resampling, even when the output headers
+  matched the input. Predictions are now sampled on the original physical grid,
+  including foreground crops and oblique orientations. Existing weights produce
+  corrected predictions without retraining; recompute metrics from earlier
+  versions. On KiTS this raised Dice by 5–6 points with the same weights; LiTS
+  barely changed.
+- **Validation no longer runs the GPU out of memory on large volumes.** The
+  validation Dice is now computed in tiles on the CPU and summed over the whole
+  volume, with the same formula.
+- **Inference memory.** TTA and model averages stream on the CPU, GPU outputs
+  are released before the next prediction, and if the full-volume softmax runs
+  out of GPU memory it finishes on the CPU without rerunning the network.
+
+### Changed
+
+- **Faster validation without a validation split.** With `val_percent` 0,
+  validation during training scores at most `max_val_cases` held-out cases (20
+  for new configs, set with `--max-val-cases`), the same ones every time, and no
+  longer runs on the last epoch, which `test_on_fold` repeats. On KiTS, with
+  about 100 held-out cases per fold, each validation scores 20. The saved model
+  and the final predictions don't change. Configs without `max_val_cases`
+  validate every held-out case, as before.
+- The docs and the heart and nnFoundation spleen demos use Zarr; the standalone
+  data-format benchmark script is removed.
+
+### Docker
+
+- The image installs `mist-medical[zarr]` and checks that Zarr imports during
+  the build.
+
 ## 3.0.1 — 2026-12-03
 
 A patch release that fixes the experimental surface Dice dilation losses.
@@ -22,7 +99,7 @@ A patch release that fixes the experimental surface Dice dilation losses.
 
 The first stable release of MIST 3.0. It contains everything in 3.0.0rc0 and
 3.0.0rc1 below, with no code changes since 3.0.0rc1. See
-[Upgrading to 3.0](docs/upgrading.md).
+[Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
 ## 3.0.0rc1 — 2026-11-22
 

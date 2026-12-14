@@ -44,6 +44,8 @@ _TRANSFORMS = (
 # A string here would count as true, even "false".
 _BOOLEANS = frozenset(
     {
+        "preprocessing.zarr.shards",
+        "training.hardware.zarr.local_cache",
         "preprocessing.skip",
         "preprocessing.compute_dtms",
         "preprocessing.normalize_dtms",
@@ -56,6 +58,10 @@ _BOOLEANS = frozenset(
 
 _INTEGERS = frozenset(
     {
+        "training.hardware.zarr.read_threads",
+        "training.hardware.zarr.max_open_files",
+        "training.hardware.zarr.index_cache_mb",
+        "training.hardware.zarr.prefetch_factor",
         "training.seed",
         "training.nfolds",
         "training.validate_every",
@@ -92,12 +98,18 @@ def _value_problem(path: str, value: Any) -> str | None:
         return f"'{path}' should be true or false, but is {value!r}."
     if path == "training.amp" and not (isinstance(value, bool) or value in ("auto", "fp16")):
         return f'\'{path}\' should be true, false, "auto", or "fp16", but is {value!r}.'
+    if path == "training.hardware.num_cpu_workers" and value == "auto":
+        return None
     if path in _INTEGERS and not (_is_number(value) and float(value).is_integer()):
         return f"'{path}' should be a whole number, but is {value!r}."
     if path in _NUMBERS and not _is_number(value):
         return f"'{path}' should be a number, but is {value!r}."
     if path in _FRACTIONS and not (_is_number(value) and 0 <= value <= 1):
         return f"'{path}' should be a number from 0 to 1, but is {value!r}."
+    if path == "training.max_val_cases" and not (
+        value is None or (_is_number(value) and float(value).is_integer() and value >= 1)
+    ):
+        return f"'{path}' should be a whole number of at least 1, or null, but is {value!r}."
     if path == "training.gpu_memory_budget_gb" and not (
         value is None or (_is_number(value) and value > 0)
     ):

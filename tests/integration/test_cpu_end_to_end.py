@@ -102,3 +102,52 @@ def test_full_cpu_pipeline_trains_and_predicts_with_generic_loader(
 
     predictions = list(predict_output.glob("*.nii.gz"))
     assert len(predictions) == len(dataset.patient_ids)
+
+
+def test_full_cpu_pipeline_with_a_zarr_store(tmp_path: Path) -> None:
+    """analyze -> preprocess --zarr -> train --zarr, through fold inference.
+
+    Training reads patches and validation volumes from the store in DataLoader
+    workers, and test_on_fold reads each fold's held-out images from it.
+    """
+    pytest.importorskip("zarr")
+    dataset = generate_dataset(tmp_path / "dataset")
+    outputs = run_pipeline(
+        dataset.dataset_json,
+        tmp_path / "results",
+        tmp_path / "data.zarr",
+        compute_dtms=True,
+        nfolds=2,
+        zarr=True,
+    )
+    results_dir = outputs.results_dir
+    config_path = results_dir / "config.json"
+    config = io.read_json_file(str(config_path))
+    config["training"]["min_steps_per_epoch"] = 2
+    io.write_json_file(config_path, config)
+
+    train_entry(
+        [
+            "--results",
+            str(results_dir),
+            "--zarr",
+            str(outputs.numpy_dir),
+            "--loss",
+            "bl",
+            "--epochs",
+            "2",
+            "--warmup-epochs",
+            "0",
+            "--batch-size-per-gpu",
+            "1",
+            "--num-workers-evaluate",
+            "1",
+            "--overwrite",
+        ]
+    )
+
+    for fold in range(2):
+        assert (results_dir / "models" / f"fold_{fold}.pt").is_file()
+    predictions = list((results_dir / "predictions" / "train" / "raw").glob("*.nii.gz"))
+    assert len(predictions) == len(dataset.patient_ids)
+    assert (results_dir / "results.csv").is_file()

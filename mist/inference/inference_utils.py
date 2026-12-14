@@ -1,7 +1,7 @@
 """Utility functions for MIST inference modules."""
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,6 @@ import torch
 from mist.analyze_data import analyzer_utils
 from mist.inference.inference_constants import InferenceConstants as ic
 from mist.models import model_loader
-from mist.preprocessing import preprocess
 from mist.utils import sitk_io
 
 
@@ -112,8 +111,8 @@ def back_to_original_space(
     All predictions are natively in RAI orientation, possibly cropped to the
     foreground, and in the target spacing. This function will place the
     prediction back into the original image space by reorienting, resampling,
-    possibly padding back to the original size, and copying the original image
-    header to the prediction's header.
+    possibly padding back to the original size, using the original image
+    as the physical reference grid.
 
     Args:
         raw_prediction: The prediction to place back into the original image
@@ -142,30 +141,14 @@ def back_to_original_space(
     Returns:
         The prediction in the original image space, as a SimpleITK image.
     """
-    # Convert prediction to a SimpleITK image.
-    prediction = sitk_io.image_from_array(raw_prediction, spacing=target_spacing)
-
-    # Reorient prediction.
-    prediction = sitk_io.reorient_image(prediction, sitk_io.get_orientation(original_image))
-    prediction.SetDirection(original_image.GetDirection())
-
-    # Resample prediction to original image space.
-    prediction = preprocess.resample_mask(
-        prediction,
-        labels=training_labels,
-        target_spacing=original_image.GetSpacing(),
-        new_size=_original_space_size(original_image, foreground_bounding_box),
+    # Use the same reference-grid restoration for discrete masks, interpolating
+    # each one-hot label before argmax as resample_mask does.
+    return labels_from_probabilities_in_original_space(
+        ((raw_prediction == label).astype(np.float32) for label in training_labels),
+        original_image,
+        target_spacing,
+        foreground_bounding_box,
     )
-
-    # Appropriately pad back to original size if necessary.
-    if foreground_bounding_box is not None:
-        prediction = decrop_from_fg(prediction, foreground_bounding_box)
-
-    # Copy header from original image onto the prediction so they match. This
-    # will take care of other details in the header like the origin and the
-    # image bounding box.
-    prediction = sitk_io.new_image_like(original_image, sitk_io.array_from_image(prediction))
-    return prediction
 
 
 def _original_space_size(
@@ -195,7 +178,7 @@ def _channel_to_original_space(
     foreground_bounding_box: dict[str, Any] | None,
     interpolator: int,
 ) -> sitk.Image:
-    """Reorient, resample, and decrop one continuous channel.
+    """Restore one canonical channel directly onto the original physical grid.
 
     Args:
         channel: One channel of a probability volume, of shape (D, H, W).
@@ -208,18 +191,50 @@ def _channel_to_original_space(
     Returns:
         The channel in the original image's size, as a SimpleITK image.
     """
-    channel_image = sitk_io.image_from_array(channel, spacing=target_spacing)
+    # Reproduce preprocessing's canonical permutation/flips from a one-voxel
+    # image. Only the direction determines these operations; using a probe
+    # avoids copying the original volume for every probability channel.
+    probe = sitk.Image([1, 1, 1], sitk.sitkUInt8)
+    probe.SetDirection(original_image.GetDirection())
+    orienter = sitk.DICOMOrientImageFilter()
+    # SimpleITK LPS is MIST/ANTs RAI; see sitk_io.reorient_image.
+    orienter.SetDesiredCoordinateOrientation("LPS")
+    canonical_probe = orienter.Execute(probe)
 
-    # Reorient the channel to match the original image's orientation.
-    channel_image = sitk_io.reorient_image(channel_image, sitk_io.get_orientation(original_image))
-    channel_image.SetDirection(original_image.GetDirection())
+    index = [0, 0, 0]
+    if foreground_bounding_box is not None:
+        index = [int(foreground_bounding_box[f"{axis}_start"]) for axis in "xyz"]
+    output_size = _original_space_size(original_image, foreground_bounding_box)
+    canonical_index = index.copy()
+    for native_axis, flipped in zip(
+        orienter.GetPermuteOrder(), orienter.GetFlipAxes(), strict=True
+    ):
+        if flipped:
+            canonical_index[native_axis] += output_size[native_axis] - 1
 
-    # Resample to the original image's spacing using continuous interpolation.
-    channel_image = preprocess.resample_image(
+    # Preprocessing resets direction to identity before resampling, preserving
+    # canonical origin and sampling in index axes. Reattach the canonical
+    # direction here, including obliquity, to recover those physical locations.
+    channel_image = sitk_io.image_from_array(
+        channel,
+        spacing=target_spacing,
+        origin=original_image.TransformIndexToPhysicalPoint(canonical_index),
+        direction=canonical_probe.GetDirection(),
+    )
+
+    # Sample the actual original (or cropped original) voxel grid. Reversing
+    # the resampled array first would anchor a flipped axis to its rounded new
+    # extent rather than the original extent, displacing thick-slice scans.
+    channel_image = sitk.Resample(
         channel_image,
-        target_spacing=original_image.GetSpacing(),
-        new_size=_original_space_size(original_image, foreground_bounding_box),
+        size=output_size,
+        transform=sitk.Transform(),
         interpolator=interpolator,
+        outputOrigin=original_image.TransformIndexToPhysicalPoint(index),
+        outputSpacing=original_image.GetSpacing(),
+        outputDirection=original_image.GetDirection(),
+        defaultPixelValue=0.0,
+        outputPixelType=sitk.sitkFloat32,
     )
 
     # Appropriately pad back to original size if necessary.
@@ -239,9 +254,8 @@ def probabilities_back_to_original_space(
     Mirrors back_to_original_space, but restores a continuous, multi-channel
     (C, D, H, W) probability volume (the pre-argmax softmax output) instead
     of a single discrete label mask. Each channel is resampled independently
-    with continuous interpolation via preprocess.resample_image, rather than
-    the label-aware preprocess.resample_mask used for discrete masks, and the
-    restored channels are merged back into one multi-component image instead
+    onto the original physical grid with continuous B-spline interpolation.
+    The restored channels are merged into one multi-component image instead
     of being collapsed with argmax.
 
     Args:
@@ -280,7 +294,7 @@ def probabilities_back_to_original_space(
 
 
 def labels_from_probabilities_in_original_space(
-    raw_probabilities: npt.NDArray[Any],
+    raw_probabilities: Iterable[npt.NDArray[Any]],
     original_image: sitk.Image,
     target_spacing: tuple[float, float, float],
     foreground_bounding_box: dict[str, Any] | None,
@@ -298,8 +312,8 @@ def labels_from_probabilities_in_original_space(
     classes. Ties go to the lower class index, as with numpy.argmax.
 
     Args:
-        raw_probabilities: The per-class probability volume, of shape
-            (C, D, H, W), at the training spacing.
+        raw_probabilities: Per-class probability channels at the training
+            spacing, as a (C, D, H, W) array or an iterable of channels.
         original_image: The original SimpleITK image.
         target_spacing: The spacing used for training.
         foreground_bounding_box: The foreground bounding box, or None. See

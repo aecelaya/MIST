@@ -313,6 +313,21 @@ def build_base_config() -> dict[str, Any]:
             },
             "compute_dtms": False,
             "normalize_dtms": True,
+            "data_format": None,
+            "zarr": {
+                "chunks": "auto",
+                "shards": True,
+                "codec": {"name": "blosc", "cname": "zstd", "clevel": 3, "shuffle": "shuffle"},
+                "format_version": None,
+                "zarr_version": None,
+                "chunk_source": None,
+                "planning": {
+                    "max_seconds": 30,
+                    "sample_mb": 128,
+                    "read_trials": 4,
+                    "latency_tolerance": 0.25,
+                },
+            },
         },
         "model": {
             "architecture": "nnunet-plain",
@@ -330,6 +345,10 @@ def build_base_config() -> dict[str, Any]:
             # it every epoch can dominate training time on large datasets. Configs
             # from before this default keep validating as they did.
             "validate_every": 25,
+            # Without a validation split, validation only tracks the held-out fold,
+            # so it uses at most this many of its cases, the same ones every time.
+            # null validates every held-out case, as configs from before this did.
+            "max_val_cases": 20,
             "epochs": 1000,
             "min_steps_per_epoch": 250,
             "batch_size_per_gpu": "auto",
@@ -370,7 +389,23 @@ def build_base_config() -> dict[str, Any]:
             },
             "hardware": {
                 "num_gpus": None,
-                "num_cpu_workers": 4,
+                "num_cpu_workers": "auto",
+                "zarr": {
+                    "read_threads": 3,
+                    "local_cache": True,
+                    "max_open_files": 256,
+                    "index_cache_mb": 8,
+                    "prefetch_factor": 4,
+                    "planning": {
+                        "worker_candidates": [4, 8, 12],
+                        "max_seconds": 120,
+                        "warmup_batches": 20,
+                        "timed_batches": 256,
+                        "pipeline_steps": 32,
+                        "rounds": 2,
+                        "tolerance": 0.05,
+                    },
+                },
                 "master_addr": "localhost",
                 "master_port": 12345,
                 # Resolved against the current hardware at train time (mirrors

@@ -9,7 +9,7 @@ from mist.cli import args as argmod
 from mist.cli.finalize_entrypoint import run_finalize
 from mist.inference.inference_runners import test_on_fold
 from mist.training.trainers.patch_3d_trainer import Patch3DTrainer
-from mist.utils import io
+from mist.utils import data_format, io
 from mist.utils.console import print_info
 
 
@@ -29,13 +29,16 @@ def _parse_train_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _ensure_required_artifacts(ns: argparse.Namespace) -> tuple[Path, bool]:
-    """Verify results & numpy folders contain the expected structure.
+    """Verify the results folder and preprocessed data have the expected structure.
+
+    The preprocessed data must be in the format its flag (--numpy or --zarr)
+    names, so a mix-up fails here rather than partway through training.
 
     Returns:
         Tuple[Path, bool]: (results_dir, has_test_paths)
     """
     results_dir = Path(ns.results).expanduser().resolve()
-    numpy_dir = Path(ns.numpy).expanduser().resolve()
+    data = data_format.from_args(ns)
 
     # Results folder must already exist and contain required files.
     if not results_dir.is_dir():
@@ -52,9 +55,15 @@ def _ensure_required_artifacts(ns: argparse.Namespace) -> tuple[Path, bool]:
 
     has_test_paths = (results_dir / "test_paths.csv").is_file()
 
+    if data.format == data_format.ZARR:
+        data_format.check_format(data)
+        return results_dir, has_test_paths
+
     # NumPy directory must exist with required subfolders.
+    numpy_dir = Path(data.location)
     if not numpy_dir.is_dir():
         raise FileNotFoundError(f"NumPy directory does not exist: {numpy_dir}")
+    data_format.check_format(data)
 
     required_np_subdirs = ["images", "labels"]  # 'dtms' is optional.
     missing_np = [d for d in required_np_subdirs if not (numpy_dir / d).is_dir()]

@@ -521,6 +521,33 @@ def test_setup_folds_with_dtms_and_valsplit(tmp_pipeline, mist_args, monkeypatch
     assert len(fold0["val_images"]) > 0
 
 
+def test_setup_folds_reads_paths_from_a_zarr_store(tmp_pipeline, mist_args, monkeypatch):
+    """With --zarr, fold paths name arrays in the store, DTMs included."""
+    pytest.importorskip("zarr")
+    from mist.utils import data_format
+
+    results, _ = tmp_pipeline
+    cfg = json.loads((Path(results) / "config.json").read_text())
+    cfg["training"]["loss"]["name"] = "gsl"
+    (Path(results) / "config.json").write_text(json.dumps(cfg))
+
+    store = str(Path(results).parent / "store.zarr")
+    data_format.create_zarr_store(store, data_format.zarr_record([8, 8, 8], "cli"))
+    for pid in ["p0", "p1", "p2", "p3"]:
+        arrays = {name: np.zeros((4, 4, 4, 1), np.float32) for name in data_format.ARRAYS}
+        data_format.write_zarr_case(store, pid, arrays, [8, 8, 8], {}, [1])
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    mist_args.numpy = None
+    mist_args.zarr = store
+    trainer = DummyTrainer(mist_args)
+    assert trainer.numpy_dir is None
+    fold0 = trainer.folds[0]
+    assert fold0["train_images"] == [f"{store}/p1/image", f"{store}/p3/image"]
+    assert fold0["train_dtms"] == [f"{store}/p1/dtm", f"{store}/p3/dtm"]
+    assert fold0["val_labels"] == [f"{store}/p0/label", f"{store}/p2/label"]
+
+
 def test_build_components_single_gpu(tmp_pipeline, mist_args, monkeypatch):
     """Test build_components with single GPU, no DDP."""
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
@@ -998,6 +1025,8 @@ def test_train_loop_else_branch_rank_nonzero(tmp_pipeline, mist_args, monkeypatc
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2, raising=False)
     monkeypatch.setattr(torch.cuda, "set_device", lambda idx: None, raising=False)
     monkeypatch.setattr(nn.Module, "to", lambda self, *a, **k: self, raising=False)
+    # Without a validation split the last epoch isn't validated, so validate the first.
+    _set_epochs(tmp_pipeline[0], 2, validate_every=1)
 
     trainer = DummyTrainer(mist_args, train_loss_value=1.0, val_loss_value=2.0)
     trainer.folds[0]["steps_per_epoch"] = 2
@@ -1019,6 +1048,8 @@ def test_validation_else_branch_rank_nonzero(tmp_pipeline, mist_args, monkeypatc
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2, raising=False)
     monkeypatch.setattr(torch.cuda, "set_device", lambda idx: None, raising=False)
     monkeypatch.setattr(nn.Module, "to", lambda self, *a, **k: self, raising=False)
+    # Without a validation split the last epoch isn't validated, so validate the first.
+    _set_epochs(tmp_pipeline[0], 2, validate_every=1)
 
     trainer = DummyTrainer(mist_args, train_loss_value=1.0, val_loss_value=2.0)
 
@@ -1475,10 +1506,13 @@ def test_validation_rank0_ddp_allreduce_and_mean(tmp_pipeline, mist_args, monkey
     # override it here).
     monkeypatch.setattr(bt, "SummaryWriter", CapturingWriter)
 
+    # Without a validation split the last epoch isn't validated, so validate the first.
+    _set_epochs(tmp_pipeline[0], 2, validate_every=1)
+
     # Build trainer with a known validation loss.
     trainer = DummyTrainer(mist_args, train_loss_value=1.0, val_loss_value=4.0)
 
-    # Run one epoch on rank 0 with world_size=2 (DDP enabled).
+    # Run on rank 0 with world_size=2 (DDP enabled).
     trainer.train_fold(fold=0, rank=0, world_size=2)
 
     # Ensure an all_reduce occurred somewhere (train and/or val). We
@@ -1884,10 +1918,30 @@ def test_update_best_model_restarts_after_non_finite(tmp_pipeline, mist_args, sa
     assert len(saved_model_epochs) == 1
 
 
-def test_validate_every_skips_epochs_but_always_runs_last(tmp_pipeline, mist_args, monkeypatch):
-    """Validation runs every N epochs and on the last epoch only."""
+def test_validate_every_skips_epochs_and_the_last_without_a_split(
+    tmp_pipeline, mist_args, monkeypatch
+):
+    """Without a split, validation runs every N epochs but not on the last.
+
+    test_on_fold predicts every held-out case right after training, so a
+    last-epoch validation would repeat it.
+    """
     results, _ = tmp_pipeline
-    _set_epochs(results, 5, validate_every=2)
+    _set_epochs(results, 6, validate_every=2)
+
+    trainer = SequenceValTrainer(mist_args, val_losses=[0.5] * 6)
+    trainer.train_fold(fold=0, rank=0, world_size=1)
+
+    val_steps = len(trainer.folds[0]["val_images"])
+    assert trainer.val_calls == [e for e in (1, 3) for _ in range(val_steps)]
+
+
+def test_validate_every_skips_epochs_but_always_runs_last_with_a_split(
+    tmp_pipeline, mist_args, monkeypatch
+):
+    """With a split, validation runs every N epochs and on the last epoch."""
+    results, _ = tmp_pipeline
+    _set_epochs(results, 5, validate_every=2, val_percent=0.5)
 
     writers = []
 
@@ -2496,3 +2550,75 @@ def test_checkpoint_keeps_the_fp16_gradient_scale(tmp_pipeline, mist_args, monke
     fresh = trainer.build_components(rank=0, world_size=1)
     trainer.load_checkpoint(fold=0, state=fresh)
     assert fresh["grad_scaler"].get_scale() == 128.0
+
+
+def test_worker_cli_override_disables_saved_auto_choice(tmp_pipeline, mist_args):
+    results, _ = tmp_pipeline
+    path = results / "config.json"
+    config = json.loads(path.read_text())
+    config["planning"] = {"data_loading": {"workers_auto": True, "num_cpu_workers": 8}}
+    path.write_text(json.dumps(config))
+    mist_args.num_cpu_workers = 8
+    trainer = DummyTrainer(mist_args)
+    assert trainer.config["training"]["hardware"]["num_cpu_workers"] == 8
+    assert not trainer.config["planning"]["data_loading"]["workers_auto"]
+
+
+def _write_cases(results, count):
+    """Rewrite train_paths.csv with `count` cases in two alternating folds."""
+    ids = [f"p{i}" for i in range(count)]
+    pd.DataFrame({"id": ids, "fold": [i % 2 for i in range(count)]}).to_csv(
+        Path(results) / "train_paths.csv", index=False
+    )
+
+
+def test_max_val_cases_keeps_the_same_held_out_cases(tmp_pipeline, mist_args, monkeypatch):
+    """Without a split, validation uses a fixed subset of the held-out fold."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    results, _ = tmp_pipeline
+    _write_cases(results, 20)
+    _set_epochs(results, 1, max_val_cases=3)
+
+    first = DummyTrainer(mist_args).folds
+    second = DummyTrainer(mist_args).folds
+    for fold in (0, 1):
+        held_out = {f"p{i}" for i in range(20) if i % 2 == fold}
+        images, labels = first[fold]["val_images"], first[fold]["val_labels"]
+        assert len(images) == len(labels) == 3
+        assert {Path(p).stem for p in images} <= held_out
+        assert [Path(p).stem for p in images] == [Path(p).stem for p in labels]
+        assert images == second[fold]["val_images"]
+        assert len(first[fold]["train_images"]) == 10
+
+
+def test_max_val_cases_null_or_a_split_keeps_every_case(tmp_pipeline, mist_args, monkeypatch):
+    """null keeps every held-out case; a validation split is never capped."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    results, _ = tmp_pipeline
+    _write_cases(results, 20)
+    _set_epochs(results, 1, max_val_cases=None)
+    assert len(DummyTrainer(mist_args).folds[0]["val_images"]) == 10
+
+    _set_epochs(results, 1, max_val_cases=1, val_percent=0.5)
+    assert len(DummyTrainer(mist_args).folds[0]["val_images"]) == 5
+
+
+def test_max_val_cases_keeps_one_case_per_gpu(tmp_pipeline, mist_args, monkeypatch):
+    """The cap never leaves fewer validation cases than GPUs."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    results, _ = tmp_pipeline
+    _write_cases(results, 20)
+    _set_epochs(results, 1, max_val_cases=1)
+    trainer = DummyTrainer(mist_args)
+    trainer.config["training"]["hardware"]["num_gpus"] = 4
+    images, labels = trainer._capped_validation_cases(
+        0, [f"/d/p{i}.npy" for i in range(10)], [f"/l/p{i}.npy" for i in range(10)]
+    )
+    assert len(images) == len(labels) == 4
+
+
+def test_overwrite_config_sets_max_val_cases(tmp_pipeline, mist_args, monkeypatch):
+    """--max-val-cases overrides training.max_val_cases."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
+    mist_args.max_val_cases = 7
+    assert DummyTrainer(mist_args).config["training"]["max_val_cases"] == 7

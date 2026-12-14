@@ -113,6 +113,9 @@ def test_composite_loss_weighting_can_hold_any_key(config):
         ("training", "augmentation", True, "should be a section"),
         ("training", "gpu_memory_budget_gb", "8", "should be a number of GiB above 0"),
         ("training", "gpu_memory_budget_gb", 0, "should be a number of GiB above 0"),
+        ("training", "max_val_cases", 0, "should be a whole number of at least 1"),
+        ("training", "max_val_cases", "20", "should be a whole number of at least 1"),
+        ("training", "max_val_cases", 2.5, "should be a whole number of at least 1"),
     ],
 )
 def test_invalid_values_are_found(config, section, key, value, expected):
@@ -136,6 +139,8 @@ def test_invalid_values_are_found(config, section, key, value, expected):
         ("foreground_prob", 1),
         ("gpu_memory_budget_gb", 24),
         ("gpu_memory_budget_gb", None),
+        ("max_val_cases", 20),
+        ("max_val_cases", None),
     ],
 )
 def test_valid_values_are_accepted(config, key, value):

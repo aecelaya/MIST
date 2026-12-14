@@ -1,5 +1,7 @@
 """Mean-based softmax ensembler for MIST inference."""
 
+from collections.abc import Iterable
+
 import torch
 
 from mist.inference.ensemblers.base import AbstractEnsembler
@@ -20,13 +22,25 @@ class MeanEnsembler(AbstractEnsembler):
         Returns:
             Element-wise mean tensor of shape (1, C, D, H, W).
         """
-        if not predictions:
-            raise ValueError("MeanEnsembler requires at least one prediction.")
+        return self.combine_iter(iter(predictions))
 
-        mean_prediction = torch.zeros_like(predictions[0])
-        for p in predictions:
-            mean_prediction += p
-        mean_prediction /= len(predictions)
+    def combine_iter(self, predictions: Iterable[torch.Tensor]) -> torch.Tensor:
+        """Average predictions in their original order with one accumulator.
+
+        Release each input before requesting the next one, so generators can
+        discard completed full-volume TTA and model predictions immediately.
+        """
+        mean_prediction = None
+        count = 0
+        for prediction in predictions:
+            if mean_prediction is None:
+                mean_prediction = torch.zeros_like(prediction)
+            mean_prediction += prediction
+            count += 1
+            del prediction
+        if mean_prediction is None:
+            raise ValueError("MeanEnsembler requires at least one prediction.")
+        mean_prediction /= count
         return mean_prediction
 
     def __repr__(self):

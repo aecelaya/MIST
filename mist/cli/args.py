@@ -22,6 +22,11 @@ def positive_int(value: str | int) -> int:
     return integer_value
 
 
+def worker_count(value: str | int) -> str | int:
+    """An explicit worker count, or automatic Zarr calibration."""
+    return "auto" if value == "auto" else non_negative_int(value)
+
+
 def positive_float(value: str | float) -> float:
     """Check if the input is a positive float."""
     float_value = float(value)
@@ -87,6 +92,30 @@ class ArgParser(ArgumentParser):
         )
 
 
+def add_data_format_args(parser: ArgParser) -> None:
+    """Add --numpy and --zarr, a required pair of which exactly one is passed.
+
+    Safe to call more than once on one parser (mist_run_all adds the preprocess
+    and train arguments to the same parser): later calls do nothing.
+    """
+    if "--numpy" in parser._option_string_actions:
+        return
+    g = parser.add_mutually_exclusive_group(required=True)
+    g.add_argument(
+        "--numpy",
+        type=str,
+        help="Folder of preprocessed NumPy data: one .npy file per case and array.",
+    )
+    g.add_argument(
+        "--zarr",
+        type=str,
+        help=(
+            "Zarr store of preprocessed data, chunked for patch reads: a local path "
+            'or a URL such as s3:// or gs://. Needs `pip install "mist-medical[zarr]"`.'
+        ),
+    )
+
+
 def add_analyzer_args(parser: ArgParser) -> None:
     """Add arguments for the Analyzer class."""
     g = parser.add_argument_group("Analyzer")
@@ -114,7 +143,23 @@ def add_preprocess_args(parser: ArgParser) -> None:
     """Add arguments for the preprocessing pipeline."""
     g = parser.add_argument_group("Preprocess")
     g.add_argument("--results", type=str, required=True, help="Path to output of MIST pipeline.")
-    g.add_argument("--numpy", type=str, required=True, help="Path to preprocessed NumPy data.")
+    add_data_format_args(parser)
+    g.add_argument(
+        "--zarr-chunks",
+        nargs=3,
+        type=positive_int,
+        metavar=("X", "Y", "Z"),
+        help=("Override the automatically planned Zarr chunk shape with X Y Z. Only with --zarr."),
+    )
+    parser.boolean_flag(
+        "--zarr-shards",
+        default=None,
+        help=(
+            "Store each Zarr array as one shard file holding all its chunks, so a "
+            "case is a few files rather than hundreds. Pass false to store one "
+            "file per chunk. Only with --zarr."
+        ),
+    )
     g.add_argument(
         "--num-workers-preprocess",
         type=positive_int,
@@ -154,7 +199,7 @@ def add_train_args(parser: ArgParser) -> None:
     g = parser.add_argument_group("Train")
     # Input data.
     g.add_argument("--results", type=str, required=True, help="Path to output of MIST pipeline.")
-    g.add_argument("--numpy", type=str, required=True, help="Path to preprocessed NumPy data.")
+    add_data_format_args(parser)
 
     # Model.
     g.add_argument(
@@ -223,6 +268,12 @@ def add_train_args(parser: ArgParser) -> None:
     )
     g.add_argument("--folds", nargs="+", type=int, help="Specify which folds to run.")
     g.add_argument(
+        "--num-cpu-workers",
+        type=worker_count,
+        default=None,
+        help="DataLoader workers per GPU, or auto to calibrate Zarr loading.",
+    )
+    g.add_argument(
         "--val-percent",
         type=float_0_1,
         help=(
@@ -234,7 +285,18 @@ def add_train_args(parser: ArgParser) -> None:
     g.add_argument(
         "--validate-every",
         type=positive_int,
-        help="Run validation every N epochs (always on the last epoch).",
+        help=(
+            "Run validation every N epochs. With a validation split (--val-percent "
+            "above 0) it also runs on the last epoch."
+        ),
+    )
+    g.add_argument(
+        "--max-val-cases",
+        type=positive_int,
+        help=(
+            "Without a validation split (--val-percent 0), validate on at most N "
+            "held-out cases, the same ones each time."
+        ),
     )
     g.add_argument(
         "--resume",

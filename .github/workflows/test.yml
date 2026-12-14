@@ -49,15 +49,16 @@ jobs:
     # Install the package itself so dependencies come from pyproject.toml
     # (single source of truth — including the torch version constraint) rather
     # than a hand-maintained list that can drift. The [dev] extra brings in
-    # pytest itself; only the test-time tools that aren't in either group are
-    # listed explicitly.
+    # pytest itself, and [zarr] the optional Zarr store support (nothing on
+    # Python 3.10, where the Zarr tests skip); only the test-time tools that
+    # aren't in either group are listed explicitly.
     # setuptools<81 is required because coverage-badge imports pkg_resources,
     # which Python >= 3.12 environments no longer bundle and setuptools >= 81
     # no longer ships.
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[dev]" pytest-cov coverage-badge "setuptools<81"
+        pip install -e ".[dev,zarr]" pytest-cov coverage-badge "setuptools<81"
 
     # Results folders trained by older releases (2.3.0 through 2.5.0rc0), for
     # tests/compat. They're too large for git, so they live on the

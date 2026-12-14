@@ -25,7 +25,7 @@ from mist.models import model_loader
 from mist.postprocessing.postprocessor import Postprocessor
 from mist.preprocessing import preprocess, preprocessing_utils
 from mist.training import patch_planning, training_utils
-from mist.utils import hardware, io, progress_bar, sitk_io
+from mist.utils import data_format, hardware, io, progress_bar, sitk_io
 from mist.utils.console import print_error, print_section_header, print_success
 
 
@@ -196,7 +196,7 @@ def test_on_fold(
 
     # Extract the results directory from the MIST arguments.
     results_dir = Path(mist_args.results)
-    numpy_dir = Path(mist_args.numpy)
+    data = data_format.from_args(mist_args)
     models_dir = results_dir / "models"
     config_path = results_dir / "config.json"
     config = io.read_json_file(config_path)
@@ -205,11 +205,8 @@ def test_on_fold(
     train_df = pd.read_csv(results_dir / "train_paths.csv")
     test_df = train_df.loc[train_df["fold"] == fold_number]
 
-    # Construct paths to preprocessed .npy image volumes.
-    test_image_paths = training_utils.get_npy_paths(
-        data_dir=numpy_dir / "images",
-        patient_ids=list(test_df["id"]),
-    )
+    # Construct paths to the preprocessed images, .npy files or Zarr arrays.
+    test_image_paths = training_utils.get_data_paths(data, data_format.IMAGE, list(test_df["id"]))
 
     # Get bounding box data.
     foreground_bounding_boxes = pd.read_csv(results_dir / "fg_bboxes.csv")

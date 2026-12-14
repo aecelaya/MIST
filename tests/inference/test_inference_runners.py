@@ -263,7 +263,7 @@ def fold_runner(mock_mist_config, monkeypatch, tmp_path):
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
-    def run(fold=0, cfg=None, device=None, train_df=None, bbox_df=None):
+    def run(fold=0, cfg=None, device=None, train_df=None, bbox_df=None, zarr_store=None):
         cfg = cfg or copy.deepcopy(mock_mist_config)
         mock_read_json.return_value = cfg
 
@@ -275,7 +275,10 @@ def fold_runner(mock_mist_config, monkeypatch, tmp_path):
         (results_dir / "config.json").write_text("{}", encoding="utf-8")
         mock_get_test_dataset.return_value = _DummyLoader(n=len(df[df["fold"] == fold]))
 
-        mist_args = SimpleNamespace(results=str(results_dir), numpy=str(numpy_dir))
+        if zarr_store is None:
+            mist_args = SimpleNamespace(results=str(results_dir), numpy=str(numpy_dir))
+        else:
+            mist_args = SimpleNamespace(results=str(results_dir), zarr=zarr_store)
         ir.test_on_fold(mist_args=mist_args, fold_number=fold, device=device)
 
     return SimpleNamespace(
@@ -285,6 +288,7 @@ def fold_runner(mock_mist_config, monkeypatch, tmp_path):
         predict_single=predict_single,
         printed=printed,
         loader_calls=loader_calls,
+        get_test_dataset=mock_get_test_dataset,
     )
 
 
@@ -1025,3 +1029,18 @@ def test_infer_from_dataframe_runs_under_inference_mode(
     assert inference_mode_entered, (
         "torch.inference_mode() should be entered during infer_from_dataframe"
     )
+
+
+def test_test_on_fold_reads_images_from_a_zarr_store(fold_runner, monkeypatch):
+    """With --zarr, the fold's held-out images are read from the store."""
+    from mist.utils import data_format
+
+    df = _make_train_df(0)
+    ids = [str(pid) for pid in df["id"]]
+    monkeypatch.setattr(
+        data_format, "zarr_case_arrays", lambda location: {f"{pid}/image" for pid in ids}
+    )
+    fold_runner.run(fold=0, train_df=df, zarr_store="gs://bucket/data.zarr")
+    image_paths = fold_runner.get_test_dataset.call_args.kwargs["image_paths"]
+    expected = [f"gs://bucket/data.zarr/{pid}/image" for pid in df[df["fold"] == 0]["id"]]
+    assert image_paths == expected

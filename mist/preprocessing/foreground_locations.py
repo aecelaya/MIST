@@ -1,14 +1,16 @@
 """Where each foreground class is in a case, for foreground-oversampled patches.
 
 mist_preprocess finds these once per case and saves them next to the labels, in
-a `foreground` folder, as nnU-Net does. The generic loader reads them instead of
-scanning every full label in every worker, which is slow for large images such
-as abdominal CT. Data preprocessed before this existed has no such folder, so
-the loader falls back to scanning the label.
+a `foreground` folder, as nnU-Net does. With --zarr they're saved in each case's
+group instead (see mist.utils.data_format). The generic loader reads them instead
+of scanning every full label in every worker, which is slow for large images such
+as abdominal CT. Data preprocessed before this existed has no such folder, so the
+loader falls back to scanning the label.
 """
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -111,3 +113,47 @@ def load(path: str | Path, labels: Sequence[int]) -> dict[int | None, np.ndarray
             }
     except (OSError, ValueError, KeyError):
         return None
+
+
+def save_to_group(
+    group: Any,
+    locations: dict[int | None, np.ndarray],
+    labels: Sequence[int],
+) -> None:
+    """Save a case's foreground locations in a Zarr group, one array per class.
+
+    Args:
+        group: An empty, writable Zarr group.
+        locations: The output of find.
+        labels: The classes find was given, saved as the group's "labels"
+            attribute.
+    """
+    group.attrs["labels"] = [int(label) for label in labels]
+    for key, coords in locations.items():
+        name = _ANY_KEY if key is None else str(key)
+        group.create_array(name, data=np.ascontiguousarray(coords))
+
+
+def load_from_group(location: str, labels: Sequence[int]) -> dict[int | None, np.ndarray] | None:
+    """Load a case's foreground locations from a Zarr group.
+
+    Args:
+        location: The group's path or URL, ``<store>/<id>/foreground``.
+        labels: The classes training samples from.
+
+    Returns:
+        The locations, as find returns them, or None if the group is missing
+        or was saved for different classes.
+    """
+    import zarr
+
+    try:
+        group = zarr.open_group(location, mode="r")
+    except (FileNotFoundError, KeyError):
+        return None
+    if list(group.attrs.get("labels", [])) != [int(label) for label in labels]:
+        return None
+    return {
+        (None if name == _ANY_KEY else int(name)): np.asarray(array[...])
+        for name, array in group.arrays()
+    }

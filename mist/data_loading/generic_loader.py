@@ -47,6 +47,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Sampler, default_collate
 
+from mist.data_loading import array_sources
 from mist.preprocessing import foreground_locations
 from mist.utils import hardware
 
@@ -171,8 +172,14 @@ def _shard_indices(num_examples: int, rank: int, world_size: int) -> list[int]:
     return list(range(rank, num_examples, world_size))
 
 
-def _load_case(path: str) -> np.ndarray:
-    """Memory-map one preprocessed .npy array (image, label, or DTM).
+def _load_case(path: str) -> Any:
+    """Open one preprocessed array (image, label, or DTM) without reading it.
+
+    A .npy file is memory-mapped; an array in a Zarr store (written by
+    mist_preprocess --zarr) is opened with Zarr, once per worker process, and
+    slicing it reads only the chunks the slice touches. See
+    mist.data_loading.array_sources. The rest of this docstring explains the
+    NumPy case.
 
     ``mmap_mode="r"`` avoids reading the whole file into a fresh in-memory
     array on every call -- the OS page cache handles caching transparently
@@ -201,7 +208,7 @@ def _load_case(path: str) -> np.ndarray:
     before wrapping in a `torch.Tensor` -- so a read-only memmap view never
     hits an in-place write anywhere in this pipeline.
     """
-    return np.load(path, mmap_mode="r")
+    return array_sources.open_array(path)
 
 
 def _random_anchor(
@@ -314,13 +321,17 @@ def _read_inside(
     which on network filesystems such as NFS made LiTS-sized patches take
     seconds; a few hundred large reads don't. Arrays that aren't a C-ordered
     memory map (Fortran-order labels from before 2.5.0, or in-memory arrays)
-    are sliced as before.
+    are sliced as before. Zarr arrays are sliced too, which reads only the
+    chunks the patch touches.
 
     Returns:
         The slice inside the array, as a new in-memory array, and (before,
         after) zero padding per axis.
     """
     view, pad = _slice_inside(array, starts, shape)
+    if not isinstance(array, np.ndarray):
+        # Zarr arrays read only the chunks the slice touches into a new array.
+        return np.asarray(view), pad
     if not (
         isinstance(array, np.memmap)
         and array.filename
@@ -348,6 +359,24 @@ def _read_inside(
                     raise OSError(f"Unexpected end of file reading {array.filename}.")
                 done += count
     return block[:, :, w0 : w0 + cols], pad
+
+
+def _read_case_inside(
+    arrays: Sequence[Any], starts: Sequence[int], shape: Sequence[int]
+) -> tuple[list[np.ndarray], list[tuple[int, int]]]:
+    """Read an identical crop from each array, overlapping Zarr array reads."""
+    if any(isinstance(array, np.ndarray) for array in arrays):
+        reads = [_read_inside(array, starts, shape) for array in arrays]
+        return [read for read, _ in reads], reads[0][1]
+    inside = []
+    pad = []
+    for start, size, dim in zip(starts, shape, arrays[0].shape[:3], strict=True):
+        low = min(max(0, start), dim)
+        high = max(min(dim, start + size), low)
+        inside.append(slice(low, high))
+        before = min(max(low - start, 0), size - (high - low))
+        pad.append((before, size - before - (high - low)))
+    return array_sources.read_case_patch(arrays, tuple(inside)), pad
 
 
 def _pad_on_device(array: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
@@ -422,18 +451,16 @@ def _extract_patch(
 def _to_channels_first(array: np.ndarray) -> torch.Tensor:
     """Move a (D, H, W, C) array to (C, D, H, W).
 
-    Uses `np.array(..., order="C")` (default `copy=True`) rather than
-    `np.ascontiguousarray`, which is a no-op -- returns the input unchanged,
-    no copy -- whenever it's already C-contiguous. That's not just a missed
-    optimization: a moveaxis view over `_load_case`'s memory-mapped (read-
-    only) `.npy` reads can already be C-contiguous (e.g. `_FullVolumeDataset`,
-    which never crops), so `ascontiguousarray` would silently hand back a
-    read-only array wrapped in a torch.Tensor -- PyTorch warns loudly about
-    exactly this ("writing to this tensor will result in undefined
-    behavior"). `np.array()`'s default `copy=True` guarantees an actually
-    new, writable buffer regardless of the input's contiguity.
+    Already writable, contiguous crops can be wrapped without another copy.
+    Read-only memory maps and noncontiguous channel layouts are copied into a
+    writable C-order buffer before tensor conversion.
     """
-    return torch.from_numpy(np.array(np.moveaxis(array, -1, 0), order="C"))
+    channels_first = np.moveaxis(array, -1, 0)
+    # Zarr crops are fresh writable arrays. Keep them when already contiguous;
+    # read-only memmaps and strided crops still need a writable contiguous copy.
+    if not channels_first.flags.writeable or not channels_first.flags.c_contiguous:
+        channels_first = np.array(channels_first, order="C")
+    return torch.from_numpy(channels_first)
 
 
 class _PatchTrainingDataset(Dataset):
@@ -457,7 +484,12 @@ class _PatchTrainingDataset(Dataset):
         oversampling: float | None,
         extract_patches: bool,
         patch_margin: tuple[int, int, int] = (0, 0, 0),
+        zarr_settings: dict[str, Any] | None = None,
+        _calibration_seed: tuple[int, int] | None = None,
     ):
+        self._zarr_settings = zarr_settings
+        self._calibration_seed = _calibration_seed
+        self._calibration_draw = 0
         self._image_paths = image_paths
         self._label_paths = label_paths
         self._dtm_paths = dtm_paths
@@ -479,20 +511,30 @@ class _PatchTrainingDataset(Dataset):
     ) -> dict[int | None, np.ndarray]:
         """Return a case's foreground locations, finding them only once."""
         if index not in self._foreground_cache:
-            saved = foreground_locations.load(
-                foreground_locations.path_for(self._label_paths[index]), self._labels
-            )
+            saved = array_sources.load_foreground(self._label_paths[index], self._labels)
             if saved is None:
                 saved = foreground_locations.find(label, self._labels, rng)
             self._foreground_cache[index] = saved
         return self._foreground_cache[index]
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        if self._zarr_settings is not None:
+            array_sources.configure(self._zarr_settings)
         image = _load_case(self._image_paths[index])
         label = _load_case(self._label_paths[index])
         dtm = _load_case(self._dtm_paths[index]) if self._dtm_paths else None
 
-        rng = np.random.default_rng()
+        if self._calibration_seed is None:
+            rng = np.random.default_rng()
+        else:
+            seed, batch = self._calibration_seed
+            worker = torch.utils.data.get_worker_info()
+            workers = worker.num_workers if worker else 1
+            worker_id = worker.id if worker else 0
+            draw = self._calibration_draw
+            self._calibration_draw += 1
+            global_draw = (draw // batch) * workers * batch + worker_id * batch + draw % batch
+            rng = np.random.default_rng(int(seed) % (2**32) + global_draw)
 
         if self._extract_patches and _PAD_ON_DEVICE:
             starts, shape = _patch_window(
@@ -504,15 +546,16 @@ class _PatchTrainingDataset(Dataset):
                 self._patch_margin,
                 lambda: self._cached_locations(index, label, rng),
             )
-            image, pad = _read_inside(image, starts, shape)
-            label, _ = _read_inside(label, starts, shape)
+            arrays = [image, label] + ([dtm] if dtm is not None else [])
+            patches, pad = _read_case_inside(arrays, starts, shape)
+            image, label = patches[:2]
             batch = {
                 "image": _to_channels_first(image),
                 "label": _to_channels_first(label),
                 "pad": torch.tensor(pad, dtype=torch.int64),
             }
             if dtm is not None:
-                batch["dtm"] = _to_channels_first(_read_inside(dtm, starts, shape)[0])
+                batch["dtm"] = _to_channels_first(patches[2])
             return batch
 
         if self._extract_patches:
@@ -529,11 +572,11 @@ class _PatchTrainingDataset(Dataset):
             )
 
         batch = {
-            "image": _to_channels_first(image),
-            "label": _to_channels_first(label),
+            "image": _to_channels_first(array_sources.read_all(image)),
+            "label": _to_channels_first(array_sources.read_all(label)),
         }
         if dtm is not None:
-            batch["dtm"] = _to_channels_first(dtm)
+            batch["dtm"] = _to_channels_first(array_sources.read_all(dtm))
         return batch
 
 
@@ -567,9 +610,15 @@ class _FullVolumeDataset(Dataset):
         return len(self._image_paths)
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        batch = {"image": _to_channels_first(_load_case(self._image_paths[index]))}
+        batch = {
+            "image": _to_channels_first(
+                array_sources.read_all(_load_case(self._image_paths[index]))
+            )
+        }
         if self._label_paths is not None:
-            batch["label"] = _to_channels_first(_load_case(self._label_paths[index]))
+            batch["label"] = _to_channels_first(
+                array_sources.read_all(_load_case(self._label_paths[index]))
+            )
         return batch
 
 
@@ -672,6 +721,8 @@ def get_training_dataset(
     world_size: int,
     extract_patches: bool = True,
     patch_margin: tuple[int, int, int] = (0, 0, 0),
+    zarr_settings: dict[str, Any] | None = None,
+    _calibration_seed: int | None = None,
 ) -> GenericIterator:
     """Build the training iterator of foreground-oversampled patches.
 
@@ -716,6 +767,10 @@ def get_training_dataset(
         oversampling=oversampling,
         extract_patches=extract_patches,
         patch_margin=patch_margin,
+        zarr_settings=zarr_settings,
+        _calibration_seed=(_calibration_seed, batch_size)
+        if _calibration_seed is not None
+        else None,
     )
     shuffle_generator = torch.Generator().manual_seed(seed + rank)
     data_loader = DataLoader(
@@ -726,7 +781,11 @@ def get_training_dataset(
         num_workers=num_workers,
         multiprocessing_context=_multiprocessing_context(num_workers),
         pin_memory=_pin_memory(),
-        prefetch_factor=_prefetch_factor(num_workers),
+        prefetch_factor=(
+            zarr_settings["prefetch_factor"]
+            if zarr_settings and num_workers > 0
+            else _prefetch_factor(num_workers)
+        ),
     )
     return GenericIterator(data_loader, device=_target_device(rank), endless=True)
 

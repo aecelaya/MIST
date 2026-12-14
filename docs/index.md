@@ -17,14 +17,21 @@ a configuration file for when you need more control.
 
 ## Installation
 
+We recommend installing MIST with Zarr support (Python 3.11+):
+
 ```console
-pip install mist-medical
+pip install "mist-medical[zarr]"
 ```
+
+Zarr stores preprocessed data compressed: in our tests it trains as fast as
+NumPy and takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr).
+On Python 3.10, use `pip install mist-medical` and NumPy storage.
 
 This runs the whole pipeline on CPUs and NVIDIA GPUs. AMD GPUs need a ROCm
 build of PyTorch first, and NVIDIA GPUs with PyTorch 2.9 need a newer cuDNN for
 fast mixed precision. [Getting started](getting_started.md) covers both.
-Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
+Upgrading? See [Upgrading to 3.1](upgrading_3_1.md) or, from MIST 2.x,
+[Upgrading to 3.0](upgrading.md).
 
 ## Key Features
 
@@ -37,6 +44,8 @@ Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
 - **Fast data loading** that reads only each training patch, with augmentation
   on the GPU — on NVIDIA, AMD ROCm, or CPU-only hardware, with no
   NVIDIA-specific dependencies
+- **Optional Zarr storage** with automatic chunk selection during preprocessing
+  and GPU-aware worker calibration during training
 - **Sliding window inference** with configurable overlap and patch blending
 - **Test-time augmentation** and **multi-model ensembling** at inference
 - **Transfer learning** — initialize encoders from pretrained weights
@@ -53,6 +62,10 @@ to use with `--model`.
 
 ## What's New
 
+- **MIST 3.1** — Zarr storage for preprocessed data (as fast as NumPy in our
+  tests, about 8x smaller), automatic chunk and loader-worker planning, lower
+  validation and inference memory, and a fix for shifted predictions on the
+  original image grid. See [Upgrading to 3.1](upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and

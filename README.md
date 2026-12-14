@@ -23,14 +23,21 @@ a configuration file for when you need more control.
 
 ## Installation
 
+We recommend installing MIST with Zarr support (Python 3.11+):
+
 ```bash
-pip install mist-medical
+pip install "mist-medical[zarr]"
 ```
+
+Zarr stores preprocessed data compressed: in our tests it trains as fast as
+NumPy and takes about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr).
+On Python 3.10, use `pip install mist-medical` and NumPy storage.
 
 This works on CPUs and NVIDIA GPUs. For AMD GPUs, install a ROCm build of
 PyTorch first (see [Accelerator support](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#accelerator-support-nvidia-amd-rocm-cpu)).
-Docker: `docker pull mistmedical/mist:latest`. Upgrading from 2.x? See
-[Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
+Docker: `docker pull mistmedical/mist:latest` (includes Zarr). Upgrading? See
+[Upgrading to 3.1](https://mist-medical.readthedocs.io/en/latest/upgrading_3_1/)
+or, from 2.x, [Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
 ## Quick Start
 
@@ -58,7 +65,7 @@ Docker: `docker pull mistmedical/mist:latest`. Upgrading from 2.x? See
 
 ```bash
 mist_run_all --data dataset.json \
-             --numpy /path/to/numpy \
+             --zarr /path/to/data.zarr \
              --results /path/to/results
 ```
 
@@ -82,6 +89,8 @@ mist_predict --models-dir /path/to/results/models \
 - **Fast data loading** that reads only each training patch, with augmentation
   on the GPU — on NVIDIA, AMD ROCm, or CPU-only hardware, with no
   NVIDIA-specific dependencies
+- **Optional Zarr storage** with automatic chunk selection during preprocessing
+  and GPU-aware worker calibration during training
 - **Sliding window inference** with configurable overlap and patch blending
 - **Test-time augmentation** and **multi-model ensembling** at inference
 - **Postprocessing** with per-class morphological strategies defined in JSON
@@ -145,6 +154,10 @@ Full documentation, including configuration reference and advanced topics, is at
 
 ## What's New
 
+- **MIST 3.1** — Zarr storage for preprocessed data (as fast as NumPy in our
+  tests, about 8x smaller), automatic chunk and loader-worker planning, lower
+  validation and inference memory, and a fix for shifted predictions on the
+  original image grid. See [Upgrading to 3.1](docs/upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and
