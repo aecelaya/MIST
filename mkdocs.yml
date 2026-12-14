@@ -4,6 +4,8 @@ nav:
   - Getting Started: getting_started.md
   - Usage: usage.md
   - Advanced Topics: advanced_topics.md
+  - Zarr Planning: zarr_planning.md
+  - Upgrading to 3.1: upgrading_3_1.md
   - Upgrading to 3.0: upgrading.md
   - Changelog: changelog.md
 theme:

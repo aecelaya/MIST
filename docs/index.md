@@ -26,6 +26,11 @@ build of PyTorch first, and NVIDIA GPUs with PyTorch 2.9 need a newer cuDNN for
 fast mixed precision. [Getting started](getting_started.md) covers both.
 Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
 
+For Zarr storage and automatic loader planning on Python 3.11 or newer, install
+the recommended optional extra with `pip install "mist-medical[zarr]"`. NumPy
+storage remains supported. See [Upgrading to 3.1](upgrading_3_1.md) for the
+changes from 3.0.1 and how to preserve existing configurations and models.
+
 ## Key Features
 
 - **Automatic configuration** — analysis chooses target spacing,
@@ -37,6 +42,8 @@ Upgrading from MIST 2.x? See [Upgrading to 3.0](upgrading.md).
 - **Fast data loading** that reads only each training patch, with augmentation
   on the GPU — on NVIDIA, AMD ROCm, or CPU-only hardware, with no
   NVIDIA-specific dependencies
+- **Optional Zarr storage** with automatic chunk selection during preprocessing
+  and GPU-aware worker calibration during training
 - **Sliding window inference** with configurable overlap and patch blending
 - **Test-time augmentation** and **multi-model ensembling** at inference
 - **Transfer learning** — initialize encoders from pretrained weights
@@ -53,6 +60,12 @@ to use with `--model`.
 
 ## What's New
 
+- **MIST 3.1.0 (source version)** — optional Zarr storage, automatic storage and
+  loader planning, bounded CPU validation Dice, streaming TTA/model averaging,
+  and corrected restoration onto the original physical image grid. The
+  Dockerfile installs the Zarr extra. Check the available package version or
+  image tag when installing; the source version does not establish that a
+  release has been published. See [Upgrading to 3.1](upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and

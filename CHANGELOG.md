@@ -3,7 +3,7 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
-## Unreleased
+## Unreleased — 3.1.0
 
 ### Added
 
@@ -12,11 +12,12 @@ All notable changes to MIST are listed here, newest first. MIST follows
   exactly one. A store holds one group per case with chunked, Blosc-compressed
   `image`, `label`, and `dtm` arrays and the case's foreground locations, so
   training reads only the chunks a patch overlaps. This is meant for network
-  filesystems such as NFS; on local disks NumPy files stay as fast or faster.
+  filesystems such as NFS; performance depends on the dataset, cache, and job
+  resources, and cached NumPy patches can be faster.
   `STORE` can be a local path or a URL such as `s3://` or `gs://`. Install
   with `pip install "mist-medical[zarr]"` (Zarr 3.1.6 or newer, below 4;
   Python 3.11 or newer). See
-  [Preprocessed data formats](docs/advanced_topics.md#preprocessed-data-formats).
+  [Preprocessed data formats](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#preprocessed-data-formats).
 - `--zarr-chunks X Y Z` overrides the chunk shape. `--zarr-shards false` stores
   one file per chunk instead of one shard file per array.
 - **Zarr storage planning.** New configs have a `preprocessing.zarr` section
@@ -27,7 +28,7 @@ All notable changes to MIST are listed here, newest first. MIST follows
   under `planning.storage`. URL stores use conservative chunks, configs without
   a `zarr` section keep the earlier layout (half the patch size, or 64 voxels
   per axis), and training never rechunks an existing store. See
-  [Zarr configuration and planning](docs/zarr_planning.md).
+  [Zarr configuration and planning](https://mist-medical.readthedocs.io/en/latest/zarr_planning/).
 - **Loader worker planning.** New configs set
   `training.hardware.num_cpu_workers` to `"auto"`. With `--zarr` on a GPU, the
   first `mist_train` times real training steps with 4, 8 and 12 workers per GPU
@@ -45,15 +46,24 @@ All notable changes to MIST are listed here, newest first. MIST follows
 - `mist_preprocess` records the format it wrote, and `mist_train` stops early
   with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
   NumPy data.
-- `examples/benchmark_data_formats.py` times the training data loader on both
-  formats.
 
 ### Fixes
 
 - **Validation no longer runs the GPU out of memory on large volumes.** The
   validation Dice was computed on the full one-hot volume on the GPU. It is now
   accumulated in bounded FP32 tiles on the CPU, with the same formula, so the
-  validation loss is unchanged.
+  validation formula is preserved. FP32 terms use FP64 accumulation, without a
+  full-volume one-hot target or averaging of per-tile Dice scores.
+- **Inference memory recovery.** If full-volume GPU softmax cannot fit, it
+  reuses completed logits on CPU without repeating network inference. The
+  default mean TTA/model ensemble streams CPU averages and releases GPU outputs
+  before the next prediction; inverse TTA flips also run on CPU.
+- **Native reference-grid restoration.** Prediction channels are sampled on the
+  original physical grid using its canonical origin and direction, including
+  foreground crops and oblique orientations. This fixes offsets caused by
+  reversing flips around rounded resampled extents, even when final headers
+  matched. Existing weights can regenerate corrected predictions without
+  retraining; accuracy metrics need to be recomputed.
 
 ### Changed
 
@@ -64,6 +74,14 @@ All notable changes to MIST are listed here, newest first. MIST follows
   about 100 held-out cases per fold, each validation scores 20. The saved model
   and the final predictions don't change. Configs without `max_val_cases`
   validate every held-out case, as before.
+
+- Update the heart and nnFoundation spleen demos for 3.1 Zarr storage and
+  automatic loader planning; remove the standalone data-format benchmark script.
+
+### Docker
+
+- Install the optional Zarr extra for pinned and unpinned MIST versions and
+  verify that Zarr imports during the build.
 
 ## 3.0.1 — 2026-12-03
 
@@ -84,7 +102,7 @@ A patch release that fixes the experimental surface Dice dilation losses.
 
 The first stable release of MIST 3.0. It contains everything in 3.0.0rc0 and
 3.0.0rc1 below, with no code changes since 3.0.0rc1. See
-[Upgrading to 3.0](docs/upgrading.md).
+[Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
 ## 3.0.0rc1 — 2026-11-22
 

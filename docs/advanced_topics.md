@@ -28,11 +28,13 @@ your images and saving them as NIfTI files. Then, you can either set the
 Below is a `config.json` as `mist_analyze` writes it for a four-channel MRI
 dataset. The first `mist_train` replaces the `"auto"` values and `num_gpus`,
 resolves `communication_backend`, and adds a `planning` section that records
-what the patch and batch size were planned for.
+what the patch and batch size were planned for. Zarr preprocessing also records
+storage measurements under `planning.storage`; training records effective loader
+settings and calibration under `planning.data_loading`.
 
 ```json
 {
-  "mist_version": "3.0.0",
+  "mist_version": "3.1.0",
 
   "dataset_info": {
     "task": "ivygap",
@@ -58,7 +60,17 @@ what the patch and batch size were planned for.
       "z_score_std": null
     },
     "compute_dtms": false,
-    "normalize_dtms": true
+    "normalize_dtms": true,
+    "data_format": null,
+    "zarr": {
+      "chunks": "auto",
+      "shards": true,
+      "codec": {"name": "blosc", "cname": "zstd", "clevel": 3, "shuffle": "shuffle"},
+      "format_version": null,
+      "zarr_version": null,
+      "chunk_source": null,
+      "planning": {"max_seconds": 30, "sample_mb": 128, "read_trials": 4, "latency_tolerance": 0.25}
+    }
   },
 
   "model": {
@@ -113,7 +125,19 @@ what the patch and batch size were planned for.
 
     "hardware": {
       "num_gpus": null,
-      "num_cpu_workers": 4,
+      "num_cpu_workers": "auto",
+      "zarr": {
+        "read_threads": 3,
+        "local_cache": true,
+        "max_open_files": 256,
+        "index_cache_mb": 8,
+        "prefetch_factor": 4,
+        "planning": {
+          "worker_candidates": [4, 8, 12], "max_seconds": 120,
+          "warmup_batches": 20, "timed_batches": 256, "pipeline_steps": 32,
+          "rounds": 2, "tolerance": 0.05
+        }
+      },
       "master_addr": "localhost",
       "master_port": 12345,
       "communication_backend": "auto",
@@ -175,7 +199,7 @@ controls a different part of the MIST pipeline:
 | `preprocessing`  | Defines how raw images are resampled, cropped, and normalized before training.                                                                                                                                                                                                                                                                        |
 | `model`          | Specifies the model architecture and its hyperparameters (`in_channels`, `out_channels`, and any architecture-specific params such as `kernel_size` for MedNeXt).                                                                                                                                                                                     |
 | `training`       | Controls training loop, cross-validation folds, loss function, optimizer, precision, augmentation, and hardware.                                                                                                                                                                                                                                     |
-| `planning`       | Added by the first `mist_train`: what the patch and batch size were planned for. See [Training on a different GPU later](#training-on-a-different-gpu-later).                                                                                                                                                                                        |
+| `planning`       | Records patch/batch/precision planning, storage measurements from preprocessing, and runtime loader calibration. See [Training on a different GPU later](#training-on-a-different-gpu-later).                                                                                                                                                                                        |
 | `inference`      | Sliding-window parameters, ensembling, and test-time augmentation. See [Inference settings](#inference-settings).                                                                                                                                                                                                                                    |
 | `evaluation`     | Metrics and class definitions for model evaluation.                                                                                                                                                                                                                                                                                                   |
 
@@ -257,8 +281,14 @@ because it doesn't change the predictions. To choose your own, set
 
 Memory also depends on the image, so MIST recovers if it runs out: it halves the
 batch and tries again, and at a batch of 1 it stitches that image's result on the
-CPU, which is slower but takes far less GPU memory. Results for each test-time flip
-are held on the CPU until they're averaged.
+CPU, while patch evaluation stays on the GPU. If full-volume softmax runs out of
+GPU memory after stitching succeeds, MIST copies the completed logits to the CPU
+and computes softmax there without repeating the network prediction.
+
+The default mean ensemble averages TTA and model predictions incrementally on
+the CPU. GPU outputs are released before the next forward pass, and inverse TTA
+flips run on the CPU. This bounds retained full-volume predictions; custom
+ensemblers retain their list-based interface.
 
 ### Overriding the patch size
 
@@ -593,6 +623,16 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     **DTMs.** Neither SDDL variant uses precomputed DTMs — boundaries are
     computed directly from model predictions during training. The
     `--compute-dtms` flag is not required.
+
+The default `dice_ce` is `0.5 * (Dice + CE)`. Dice uses a squared-denominator
+soft Dice formulation, averaged over classes within each sample and then over
+the batch. Background is included by default. CE uses raw logits and includes
+all target voxels, including background. Constructing
+`DiceCELoss(exclude_background=True)` excludes channel 0 only from Dice; CE still
+penalizes background errors. The standard trainer currently exposes no CLI or
+configuration option for this constructor argument.
+
+Validation uses foreground-only Dice, independently of the training loss.
 
 ### Using distance transform maps
 
@@ -1050,8 +1090,19 @@ series, Radeon PRO W6000 series) report BF16 as available but have no matrix
 hardware for it, so MIST treats them like pre-Ampere NVIDIA GPUs (V100, T4,
 RTX 20 series). On those, `true` falls back to FP32.
 
-The chosen precision also applies to validation, fold testing, and
-`mist_predict`. Inference on a CPU always runs in FP32.
+The saved `training.amp` setting controls the network forward pass during
+validation, fold testing, and `mist_predict`, resolved against the inference
+hardware. `true` uses BF16 where supported and otherwise falls back to FP32;
+`"fp16"` uses FP16 on a GPU and falls back to FP32 on a CPU. `false` or a missing
+setting uses FP32. If an inference config still says `"auto"`, MIST checks BF16
+support; it does not repeat the training precision benchmark.
+
+Sliding-window accumulation, full-volume softmax, default TTA/model averaging,
+and restoration use FP32. Validation Dice also uses FP32 softmax and squared
+terms in bounded CPU tiles, with FP64 accumulation of the per-class sums. It
+applies epsilon once per full-volume sum, preserving the existing loss formula
+without a full-volume one-hot target. Mixed precision accelerates the network
+without changing this validation calculation.
 
 ### FP16
 
@@ -1205,11 +1256,12 @@ the flag you pass. Pass `mist_train` the same flag.
 | Location | Local or mounted folder | Local path, or URL such as `s3://`, `gs://` |
 | Install | Included | `pip install "mist-medical[zarr]"` (Python 3.11+) |
 
-NumPy files are the fastest on local disks. Zarr is meant for network
-filesystems such as NFS, where reading LiTS-sized volumes slowed training steps
-to seconds: a patch reads only the compressed chunks it overlaps, in a few large
-reads. On a local NVMe disk, expect Zarr to be no faster than NumPy, since
-decompressing costs a little CPU in each data loader worker.
+Zarr is an optional, recommended backend for compressed patch reads, especially
+when a large dataset exceeds the filesystem cache available to a job. Its
+benefit depends on dataset size, chunk geometry, CPU/RAM limits, and the
+filesystem. Cached NumPy patches can be faster, while Zarr adds decompression
+work in each loader worker. Benchmark with the same training settings and job
+limits; neither format is universally faster. NumPy remains supported in 3.1.
 
 ### Store layout
 
@@ -1254,32 +1306,34 @@ files usually is.
 
 ### Data loader workers
 
-Each data loader worker opens the arrays it reads the first time it needs them
-and keeps them open, so a training step only reads chunks. Workers work the same
-whether they are started by fork (MIST's default) or spawn.
+Workers reuse array handles. For compatible local sharded stores, the optimized
+reader uses positioned chunk reads with bounded caches of open shard files and
+indexes. `training.hardware.zarr` controls read threads, cache limits, and
+prefetching. Other stores use the standard Zarr reader. New configurations use
+`num_cpu_workers: "auto"` to calibrate workers after patch, batch, model, and
+precision planning. Explicit counts remain respected. See
+[Zarr configuration and planning](zarr_planning.md).
 
 ### Comparing the formats on your system
 
-`examples/benchmark_data_formats.py` times the training data loader, built the
-same way `mist_train` builds it for fold 0, on both formats:
-
-```console
-mist_preprocess --results RESULTS --numpy /nfs/data/numpy
-mist_preprocess --results RESULTS --zarr /nfs/data/data.zarr
-python examples/benchmark_data_formats.py --results RESULTS \
-    --numpy /nfs/data/numpy --zarr /nfs/data/data.zarr --steps 200
-```
-
-It prints seconds per step for each, after some warmup steps. `RESULTS` needs a
-planned patch and batch size, so run `mist_train` once or set them in
-`config.json`. To compare whole training steps, train one fold with each flag
-and compare the epoch times in the progress bar.
+For a comparison, use separate results directories copied from the same
+analysis, retaining identical fold assignments, preprocessing settings, model,
+patch, batch, and training schedule. Preprocess to separate destinations using
+`--numpy` and `--zarr`, then train the same fold with the matching flag. Compare
+steady-state training epoch timings after startup and calibration, recording
+CPU/RAM limits, workers, and cache conditions. Report full-volume validation
+separately so its cadence does not obscure loader performance.
 
 ## Docker
 
-The MIST package is also available as a Docker image. It installs cuDNN 9.15 or
-later, so mixed precision runs at full speed. Start by pulling the
-`mistmedical/mist` image from DockerHub:
+The Dockerfile for MIST 3.1 installs `mist-medical[zarr]`, uses PyTorch 2.9.1,
+and upgrades cuDNN to 9.15 or later. Build checks verify the requested MIST
+version, Zarr import, cuDNN version, compiler, and training CLI import.
+
+Published images are available as `mistmedical/mist` on Docker Hub. `latest`
+tracks stable releases; it may precede the current source checkout until a
+release is published. For reproducibility, pin an available version tag or
+digest. Start by pulling the image:
 
 ```console
 docker pull mistmedical/mist:latest
@@ -1352,8 +1406,11 @@ Another feature is the ability to adjust the train/validation/test split via the
   example, `0.05` holds out 5% of the training set. MIST warns if this leaves
   fewer than 5 validation cases, since selecting on so few is noisy.
 
-The validation loss is the soft Dice loss over the foreground classes, computed
-for each validation case with sliding-window inference. Validation runs every
+The validation loss is foreground-only soft Dice on whole volumes in
+preprocessed space, using sliding-window network inference followed by bounded
+CPU Dice computation. FP32 softmax and squared terms are summed across tiles
+before the full-volume Dice ratio is taken; validation does not average
+per-patch or per-tile Dice scores. Validation runs every
 25 epochs by default; set `validate_every` (or `--validate-every`) to change
 this. With `val_percent` above 0, it also runs on the last epoch, and only epochs
 that run validation can be chosen as the best model, so use a lower value if you
@@ -1498,17 +1555,24 @@ TTA off speeds up inference at some cost in accuracy.
 
 The network predicts at the training spacing (`spatial_config.target_spacing`),
 so each prediction is resampled back to the original image's spacing and size.
-MIST resamples each class's probabilities with linear interpolation, then takes
-the argmax at the original resolution. Boundaries therefore
-follow the network's confidence rather than an upsampled label map, which helps
-most for small or thin structures when the original images are finer than the
-training spacing. Along the low-resolution axis of anisotropic images, MIST
-uses nearest-neighbor interpolation instead, as it does when preprocessing.
+MIST samples each class's probabilities with linear interpolation on the
+original physical grid, then takes the argmax at the native resolution. This
+uses the reference image's origin, spacing, direction (including obliquity),
+and the original foreground crop. Linear interpolation applies along all axes;
+the separate anisotropic preprocessing rules do not describe this restoration.
 
-The classes are resampled one at a time, so memory use at the original
-resolution does not grow with the number of classes. When preprocessing is
-skipped, predictions are already in the original image space and nothing is
-resampled.
+Before 3.1, restoring flipped axes around rounded resampled extents could shift
+predictions even though their final headers matched the input image. The native
+reference-grid fix corrects these locations without changing model weights or
+training data. Regenerate predictions and evaluations when this affects an
+existing run; correct geometry does not guarantee every accuracy metric improves.
+
+For the default discrete output, a streamed argmax keeps the best probability
+and label volumes rather than stacking all restored classes. `--output-probs`
+also exports a full multi-component probability image, using B-spline
+interpolation on the same reference grid, and needs memory for all channels.
+When preprocessing is skipped, predictions are already in original space and
+are not resampled.
 
 ## Accelerator support (NVIDIA, AMD ROCm, CPU)
 
@@ -1686,23 +1750,30 @@ number of patients in the dataset.
 ### Training data-loading parallelism
 
 Training reads patches in `torch.utils.data.DataLoader` worker processes while
-the GPU trains on the current batch. `training.hardware.num_cpu_workers` sets the
-number of workers per GPU _(default: `4`; `8` in configs from before 3.0)_. It
-has no CLI flag; edit `config.json`. On two A100s with LiTS, 4 workers per GPU
-trained as fast as using every core, and the first epoch and validation were
-faster.
+the GPU trains on the current batch. `training.hardware.num_cpu_workers` sets
+workers per GPU and defaults to `"auto"` in new 3.1 configs. GPU Zarr runs
+calibrate resource-bounded candidates (4, 8, and 12 by default) against real
+training steps. NumPy, CPU-only runs, and failed calibrations use up to four
+workers per GPU, bounded by CPU limits. Existing numeric values are retained.
+
+Use `mist_train --num-cpu-workers N` for an explicit count, or
+`--num-cpu-workers auto` to enable calibration for an older config. Choices,
+measurements, and the reuse fingerprint are saved under `planning.data_loading`.
+See [Zarr configuration and planning](zarr_planning.md).
 
 Validation and prediction read whole volumes, so they use at most 2 workers,
 each reading one volume ahead.
 
-Batches pass through shared memory (`/dev/shm`): about `num_cpu_workers` × 4
-batches per GPU, roughly 1.5 GiB per GPU for a 128³ patch at batch size 2 with 4
-workers. In a container, give `/dev/shm` at least that much (for example,
-`docker run --shm-size=16g`).
+Batches pass through shared memory (`/dev/shm`). Training prefetches four batches
+per worker by default; Zarr runs configure this with
+`training.hardware.zarr.prefetch_factor`. Size shared memory for workers ×
+prefetch factor × decoded batch bytes × GPUs, including augmentation margins,
+image channels, labels, and optional DTMs. In containers, configure
+`--shm-size` or use `--ipc=host`.
 
 ```json
 "hardware": {
-  "num_cpu_workers": 16
+  "num_cpu_workers": "auto"
 }
 ```
 

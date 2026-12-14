@@ -13,7 +13,8 @@ Getting Started
 MIST runs every step, training included, on a CPU, an NVIDIA GPU, or an AMD
 ROCm GPU. A GPU is optional but makes training far faster. On a CPU, use a
 smaller patch, batch size, and number of epochs. You also need enough RAM to
-hold your 3D images.
+hold your 3D images. The base package supports Python 3.10 or newer; the optional
+Zarr backend requires Python 3.11 or newer and Zarr `>=3.1.6,<4`.
 
 ## Install
 
@@ -26,7 +27,7 @@ laptops, Linux workstations, HPC nodes, etc.
 pip install mist-medical
 ```
 
-### Zarr support (optional)
+### Zarr support (recommended, optional)
 
 To save preprocessed data in a Zarr store (`--zarr`) instead of NumPy files,
 install the `zarr` extra. It needs Python 3.11 or newer:
@@ -99,6 +100,8 @@ install the ROCm PyTorch wheel first, as above:
 git clone https://github.com/mist-medical/MIST.git
 cd MIST
 pip install -e .          # CPU, NVIDIA, or AMD ROCm
+# With Zarr support on Python 3.11+:
+pip install -e ".[zarr]"
 ```
 
 ## Data Format

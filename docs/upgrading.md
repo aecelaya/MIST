@@ -1,5 +1,10 @@
 # Upgrading to 3.0
 
+This page describes the 2.x-to-3.0 transition. For the current changes from
+3.0.1, see [Upgrading to 3.1](upgrading_3_1.md), including Zarr and corrected
+prediction restoration. Worker defaults and required data flags below describe
+3.0 specifically.
+
 MIST 3.0 removes NVIDIA DALI and makes MIST's own data loader the only one. It
 also includes everything from 2.5.0rc0: planning at training time, FP16,
 nnU-Net-style augmentation, `nnunet-plain`, and probability resampling. 2.5.0
@@ -56,9 +61,10 @@ Predicted labels may differ slightly at boundaries for results folders from
 before 2.5.0. Those versions took the argmax at the training spacing and
 resampled the labels back to the original image; MIST now resamples the class
 probabilities, then takes the argmax. This helps small and thin structures when
-the original images are finer than the training spacing. Along the
-low-resolution axis of anisotropic images, both use nearest-neighbor
-interpolation, so nothing changes there.
+the original images are finer than the training spacing. Current restoration
+uses linear probability interpolation along all axes. The 3.1 reference-grid
+fix also corrects physical offsets on flipped or oblique grids; see
+[Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
 
 MIST's test suite checks this against results folders trained by 2.3.0, 2.4.0,
 2.4.1, and 2.5.0rc0 (`tests/compat`).

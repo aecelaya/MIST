@@ -7,12 +7,12 @@ MIST is a **command-line tool** for medical image segmentation. The pipeline
 consists of three main stages:
 
 1. **Analysis** – Gathers dataset parameters such as target spacing,
-   normalization settings, and patch size. Produces a `config.json` file, which
+   normalization settings, and foreground cropping. Produces a `config.json` file, which
    is required for the rest of the pipeline.
 
 2. **Preprocessing** – Uses the parameters learned during analysis to preprocess
-   the data (reorient, resample, normalize, etc.) and convert it into NumPy
-   arrays.
+   the data (reorient, resample, normalize, etc.) and store it as NumPy
+   arrays or a Zarr store.
 
 3. **Training** – Trains models on the preprocessed data using five-fold cross
    validation, producing a set of models for inference.
@@ -145,21 +145,23 @@ To run the preprocessing portion of the MIST pipeline only, use the
 - `--numpy` or `--zarr` (**one is required**): Where to save the preprocessed
   data. `--numpy` takes a folder and writes one `.npy` file per case and array.
   `--zarr` takes a local path or a URL such as `s3://` or `gs://` and writes a
-  chunked, compressed Zarr store, which reads faster on network filesystems.
+  chunked, compressed Zarr store for partial patch reads. Performance depends
+  on the dataset, filesystem, and job resources.
   `--zarr` needs `pip install "mist-medical[zarr]"`. See
   [Preprocessed data formats](advanced_topics.md#preprocessed-data-formats).
 - `--zarr-chunks X Y Z`: Override the configured or automatically planned Zarr
   chunk shape. New configurations compare bounded crop reads before writing the
   full dataset. See [Zarr planning](zarr_planning.md).
 - `--zarr-shards`: Store each Zarr array as one shard file holding all its
-  chunks. Pass `false` for one file per chunk. _(default: `true`)_
+  chunks. Pass `false` for one file per chunk. When omitted, honors
+  `preprocessing.zarr.shards` (new configs: `true`).
 - `--num-workers-preprocess`: Number of parallel workers for preprocessing.
   _(default: 1)_
 - `--compute-dtms`: Compute per-class Distance Transform Maps (DTMs) from ground
   truth masks. DTMs encode each voxel's signed distance to the nearest label
   boundary and are required by certain loss functions (`bl`, `hdos`, `gsl`).
-- `--no-preprocess`: Skip preprocessing steps and only convert raw NIfTI files
-  into NumPy format.
+- `--no-preprocess`: Skip reorientation, cropping, resampling, and normalization;
+  write the NIfTI arrays directly in the selected NumPy or Zarr format.
 - `--overwrite`: Write into a `--numpy` folder that already has files, or
   replace an existing `--zarr` store. Without it, `mist_preprocess` stops.
 
@@ -167,8 +169,8 @@ To run the preprocessing portion of the MIST pipeline only, use the
 
     Use `--no-preprocess` when your images are already fully preprocessed
     externally and stored as NIfTI files. MIST will read each image as-is and
-    convert it directly to NumPy format — reorientation, cropping, resampling,
-    and normalization are all skipped. DTMs are still computed if
+    save its arrays directly in the selected format — reorientation, cropping,
+    resampling, and normalization are all skipped. DTMs are still computed if
     `--compute-dtms` is also passed.
 
 With `--numpy`, the output folder has `images`, `labels`, and, with
@@ -271,6 +273,10 @@ config says. This command has the following arguments:
 - `--max-val-cases`: Without a validation split, validate on at most N cases of
   the held-out fold, the same ones each time. The final predictions still cover
   every held-out case. _(default: `20` for new configs)_
+- `--num-cpu-workers`: DataLoader workers per GPU, an explicit positive count or
+  `auto`. New configs use `auto`; GPU Zarr runs calibrate workers against actual
+  training speed, while NumPy and fallback paths use bounded defaults. See
+  [Zarr configuration and planning](zarr_planning.md).
 - `--resume`: Resume training from the latest checkpoint. See
   [Resuming training](#resuming-training) for details.
 
@@ -443,6 +449,15 @@ The `mist_predict` command uses the following arguments:
   these files are written. Use this to later combine probabilities across
   multiple models with `mist_ensemble --input-type probabilities`. _(default:
   off)_
+
+Inference reuses `training.amp`, resolved against the current hardware, without
+running the training precision benchmark. Whole-volume softmax and the default
+averaging/restoration paths use FP32. See
+[Automatic mixed precision](advanced_topics.md#automatic-mixed-precision).
+
+Predictions are restored to the original physical reference grid before the
+argmax. The 3.1 correction can change existing predictions without retraining;
+see [Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
 
 For CSV formatted data, the CSV file must, at a minimum, have an `id` column
 with the new patient IDs and one column for each image type. For example, for

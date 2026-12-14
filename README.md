@@ -32,6 +32,11 @@ PyTorch first (see [Accelerator support](https://mist-medical.readthedocs.io/en/
 Docker: `docker pull mistmedical/mist:latest`. Upgrading from 2.x? See
 [Upgrading to 3.0](https://mist-medical.readthedocs.io/en/latest/upgrading/).
 
+For the optional, recommended Zarr backend on Python 3.11+, install
+`pip install "mist-medical[zarr]"`. NumPy remains supported. See
+[Upgrading to 3.1](docs/upgrading_3_1.md) for storage/loader planning and corrected
+prediction restoration.
+
 ## Quick Start
 
 **1. Prepare a dataset JSON** describing your data:
@@ -82,6 +87,8 @@ mist_predict --models-dir /path/to/results/models \
 - **Fast data loading** that reads only each training patch, with augmentation
   on the GPU — on NVIDIA, AMD ROCm, or CPU-only hardware, with no
   NVIDIA-specific dependencies
+- **Optional Zarr storage** with automatic chunk selection during preprocessing
+  and GPU-aware worker calibration during training
 - **Sliding window inference** with configurable overlap and patch blending
 - **Test-time augmentation** and **multi-model ensembling** at inference
 - **Postprocessing** with per-class morphological strategies defined in JSON
@@ -145,6 +152,11 @@ Full documentation, including configuration reference and advanced topics, is at
 
 ## What's New
 
+- **MIST 3.1.0 (source version)** — optional Zarr storage and automatic planning,
+  bounded CPU validation Dice, streaming inference averages, and native
+  reference-grid restoration. The Dockerfile installs Zarr support. Verify
+  package/image availability when installing; see
+  [Upgrading to 3.1](docs/upgrading_3_1.md).
 - November 2026 — **MIST 3.0** — NVIDIA DALI is gone, and MIST's own data
   loader is the only one, on NVIDIA, AMD, and CPU machines. It trained full LiTS
   in 13 s per epoch on an H100, against 67 s with DALI. Patch size, batch size, and

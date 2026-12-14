@@ -1,8 +1,10 @@
 # Zarr configuration and planning
 
 `mist_analyze` initializes `preprocessing.zarr` and `training.hardware.zarr` in
-`config.json`. Old configurations use the existing defaults when these sections
-are missing.
+`config.json`. Zarr is optional in MIST 3.1 and needs Python 3.11+ with
+`pip install "mist-medical[zarr]"` (Zarr `>=3.1.6,<4`). The base package still
+supports Python 3.10 and NumPy storage. Old configurations use the existing
+defaults when these sections are missing.
 
 `mist_preprocess --zarr STORE` saves the actual chunk shape, sharding, codec,
 format version and Zarr version under `preprocessing.zarr`. Explicit CLI chunk
@@ -21,7 +23,7 @@ uses an existing store.
   },
   "training": {
     "hardware": {
-      "num_cpu_workers": 8,
+      "num_cpu_workers": "auto",
       "zarr": {
         "read_threads": 3,
         "local_cache": true,
@@ -102,5 +104,6 @@ within this budget, but larger datasets or slow reads can shorten a trial.
 
 Explicit counts are honored. Use `mist_train --num-cpu-workers N` to force a
 count, or `--num-cpu-workers auto` to enable calibration for an older config.
+The same flags are accepted by `mist_run_all`.
 Automatic choices resolve to numeric values in the saved configuration and
 retain their origin in the planning record.
