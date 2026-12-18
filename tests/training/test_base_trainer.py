@@ -2622,3 +2622,105 @@ def test_overwrite_config_sets_max_val_cases(tmp_pipeline, mist_args, monkeypatc
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1, raising=False)
     mist_args.max_val_cases = 7
     assert DummyTrainer(mist_args).config["training"]["max_val_cases"] == 7
+
+
+# =============================================
+# training.loss.params
+# =============================================
+
+
+class _ParamLoss(DummyLoss):
+    """Dummy loss with one named parameter, to check training.loss.params."""
+
+    def __init__(self, tau_mm: float = 1.0, **kwargs):
+        super().__init__(**kwargs)
+        self.tau_mm = tau_mm
+
+
+def _set_loss_config(results, **loss_updates):
+    config_path = Path(results) / "config.json"
+    config = json.loads(config_path.read_text())
+    config["training"]["loss"].update(loss_updates)
+    config_path.write_text(json.dumps(config))
+
+
+def test_loss_params_are_passed_to_the_loss(tmp_pipeline, mist_args, monkeypatch):
+    results, _ = tmp_pipeline
+    _set_loss_config(results, params={"tau_mm": 2.5})
+    monkeypatch.setattr(bt, "get_loss", lambda name: _ParamLoss)
+
+    state = DummyTrainer(mist_args).build_components(rank=0, world_size=1)
+
+    assert state["loss_function"].loss_fn.tau_mm == 2.5
+
+
+def test_spacing_aware_loss_gets_params_and_spacing(tmp_pipeline, mist_args, monkeypatch):
+    spacing_loss = next(iter(bt.TrainerConstants.SPACING_AWARE_LOSSES))
+    results, _ = tmp_pipeline
+    _set_loss_config(results, name=spacing_loss, params={"tau_mm": 2.5})
+    received = {}
+
+    def capturing_loss_cls(tau_mm=1.0, sddl_spacing_xyz=None, **kwargs):
+        received.update(tau_mm=tau_mm, sddl_spacing_xyz=sddl_spacing_xyz)
+        return DummyLoss()
+
+    monkeypatch.setattr(bt, "get_loss", lambda name: capturing_loss_cls)
+    DummyTrainer(mist_args).build_components(rank=0, world_size=1)
+
+    assert received == {"tau_mm": 2.5, "sddl_spacing_xyz": [1.0, 1.0, 1.0]}
+
+
+def test_unknown_loss_param_fails_at_startup(tmp_pipeline, mist_args, monkeypatch):
+    results, _ = tmp_pipeline
+    _set_loss_config(results, params={"tau_m": 2.5})
+    monkeypatch.setattr(bt, "get_loss", lambda name: _ParamLoss)
+
+    with pytest.raises(ValueError, match="did you mean 'tau_mm'"):
+        DummyTrainer(mist_args)
+
+
+def test_spacing_param_is_reserved(tmp_pipeline, mist_args, monkeypatch):
+    spacing_loss = next(iter(bt.TrainerConstants.SPACING_AWARE_LOSSES))
+    results, _ = tmp_pipeline
+    _set_loss_config(results, name=spacing_loss, params={"sddl_spacing_xyz": [2, 2, 2]})
+
+    def loss_cls(sddl_spacing_xyz=None, **kwargs):
+        return DummyLoss()
+
+    monkeypatch.setattr(bt, "get_loss", lambda name: loss_cls)
+    with pytest.raises(ValueError, match="MIST sets it"):
+        DummyTrainer(mist_args)
+
+
+def test_loss_override_clears_params_of_previous_loss(tmp_pipeline, mist_args, monkeypatch):
+    results, _ = tmp_pipeline
+    _set_loss_config(results, params={"tau_mm": 2.5})
+    mist_args.loss = "other_loss"
+    monkeypatch.setattr(bt, "get_loss", lambda name: _ParamLoss)
+
+    trainer = DummyTrainer(mist_args)
+
+    assert trainer.config["training"]["loss"]["name"] == "other_loss"
+    assert trainer.config["training"]["loss"]["params"] == {}
+
+
+def test_config_without_params_key_still_trains(tmp_pipeline, mist_args):
+    """Configs written before training.loss.params existed build the loss as before."""
+    state = DummyTrainer(mist_args).build_components(rank=0, world_size=1)
+    assert state["loss_function"] is not None
+
+
+def test_resume_warns_on_loss_params_change(tmp_pipeline, mist_args, monkeypatch):
+    results, _ = tmp_pipeline
+    _set_loss_config(results, params={"tau_mm": 2.5})
+    monkeypatch.setattr(bt, "get_loss", lambda name: _ParamLoss)
+    mist_args.resume = True
+    original = json.loads((Path(results) / "config.json").read_text())
+    trainer = DummyTrainer(mist_args)
+
+    printed = []
+    monkeypatch.setattr(console_mod.console, "print", lambda msg: printed.append(str(msg)))
+    original["training"]["loss"]["params"] = {"tau_mm": 1.0}
+    trainer._check_resume_overrides(original)
+
+    assert any("training.loss.params" in s for s in printed)

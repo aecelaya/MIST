@@ -1,7 +1,6 @@
 """Constants for base trainer configurations in MIST."""
 
 import dataclasses
-from collections.abc import Sequence
 
 
 @dataclasses.dataclass(frozen=True)
@@ -32,10 +31,9 @@ class TrainerConstants:
         {"bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"}
     )
 
-    # SDDL defaults.
-    DEFAULT_SDDL_SPACING: Sequence[float] = (1.0, 1.0, 1.0)
-    DEFAULT_SDDL_TAU_MM: str = "auto"
-    DEFAULT_SDDL_TAU_MM_SAFETY_FACTOR: float = 1.25
+    # Constructor arguments the trainer sets for SPACING_AWARE_LOSSES, which
+    # training.loss.params may not set.
+    SPACING_LOSS_PARAMS: frozenset[str] = frozenset({"sddl_spacing_xyz"})
 
     # Model selection. With a validation split carved from the training data
     # (val_percent > 0), the saved model is the one with the lowest validation

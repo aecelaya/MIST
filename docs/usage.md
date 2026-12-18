@@ -158,8 +158,8 @@ To run the preprocessing portion of the MIST pipeline only, use the
 - `--num-workers-preprocess`: Number of parallel workers for preprocessing.
   _(default: 1)_
 - `--compute-dtms`: Compute per-class Distance Transform Maps (DTMs) from ground
-  truth masks. DTMs encode each voxel's signed distance to the nearest label
-  boundary and are required by certain loss functions (`bl`, `hdos`, `dwce`).
+  truth masks. DTMs encode each voxel's signed distance, in millimetres, to the
+  nearest label boundary and are required by certain loss functions (`bl`, `hdos`, `dwce`).
 - `--no-preprocess`: Skip reorientation, cropping, resampling, and normalization;
   write the NIfTI arrays directly in the selected NumPy or Zarr format.
 - `--overwrite`: Write into a `--numpy` folder that already has files, or

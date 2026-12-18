@@ -27,7 +27,7 @@ from mist.loss_functions.alpha_schedulers import (
     get_default_scheduler_config,
 )
 from mist.loss_functions.deep_supervision_wrapper import DeepSupervisionLoss
-from mist.loss_functions.loss_registry import get_loss
+from mist.loss_functions.loss_registry import check_loss_params, get_loss
 from mist.loss_functions.losses.dice import DiceLoss
 from mist.models.model_loader import (
     load_pretrained_encoder,
@@ -96,6 +96,10 @@ class BaseTrainer(ABC):
         # Warn or raise if --resume is combined with config-altering overrides.
         if getattr(self.mist_args, "resume", False):
             self._check_resume_overrides(_original_config)
+
+        # Fail now, not after data setup, on a misspelled loss parameter.
+        if self.config["training"]["loss"].get("params"):
+            self._loss_params()
 
         # Resolve hardware configuration.
         self._update_num_gpus_in_config()
@@ -240,7 +244,15 @@ class BaseTrainer(ABC):
         # command line arguments.
         # Overwrite the loss function name.
         if self.mist_args.loss is not None:
-            self.config["training"]["loss"]["name"] = self.mist_args.loss
+            loss_config = self.config["training"]["loss"]
+            if self.mist_args.loss != loss_config["name"] and loss_config.get("params"):
+                # The parameters belong to the previous loss.
+                print_warning(
+                    f"--loss {self.mist_args.loss}: clearing training.loss.params "
+                    f"{loss_config['params']}, which were set for '{loss_config['name']}'."
+                )
+                loss_config["params"] = {}
+            loss_config["name"] = self.mist_args.loss
 
         # Overwrite the composite loss weighting if specified. Populate with
         # scheduler defaults so users can see and tune all available params.
@@ -359,6 +371,11 @@ class BaseTrainer(ABC):
 
         if tr_old["loss"]["name"] != tr_new["loss"]["name"]:
             warnings.append(f"  --loss: '{tr_old['loss']['name']}' → '{tr_new['loss']['name']}'")
+
+        old_params = tr_old["loss"].get("params") or {}
+        new_params = tr_new["loss"].get("params") or {}
+        if old_params != new_params:
+            warnings.append(f"  training.loss.params: {old_params} → {new_params}")
 
         old_clw = tr_old["loss"]["composite_loss_weighting"]
         new_clw = tr_new["loss"]["composite_loss_weighting"]
@@ -614,6 +631,28 @@ class BaseTrainer(ABC):
         source_config = io.read_json_file(pretrained_config_path)
         validate_encoder_compatibility(source_config, self.config)
 
+    def _loss_params(self) -> dict[str, Any]:
+        """Keyword arguments for the loss: training.loss.params plus what MIST sets.
+
+        Raises:
+            ValueError: If training.loss.params names a parameter the loss
+                doesn't accept, or one MIST sets itself.
+        """
+        loss_config = self.config["training"]["loss"]
+        loss_name = loss_config["name"]
+        params = loss_config.get("params") or {}
+        spacing_aware = loss_name in TrainerConstants.SPACING_AWARE_LOSSES
+        check_loss_params(
+            loss_name,
+            get_loss(loss_name),
+            params,
+            reserved=TrainerConstants.SPACING_LOSS_PARAMS if spacing_aware else (),
+        )
+        loss_params = dict(params)
+        if spacing_aware:
+            loss_params["sddl_spacing_xyz"] = self.config["spatial_config"]["target_spacing"]
+        return loss_params
+
     def _use_dtms(self) -> bool:
         """Return True when the selected loss requires distance transform maps."""
         return self.config["training"]["loss"]["name"] in TrainerConstants.DTM_AWARE_LOSSES
@@ -822,10 +861,7 @@ class BaseTrainer(ABC):
         # deep supervision if the model supports it.
         loss_name = training["loss"]["name"]
         loss_cls = get_loss(loss_name)
-        loss_params = {}
-        if loss_name in TrainerConstants.SPACING_AWARE_LOSSES:
-            loss_params["sddl_spacing_xyz"] = self.config["spatial_config"]["target_spacing"]
-        loss_function = loss_cls(**loss_params)
+        loss_function = loss_cls(**self._loss_params())
         loss_function = DeepSupervisionLoss(loss_function)
 
         # Build the alpha scheduler for composite losses. Only applies when the

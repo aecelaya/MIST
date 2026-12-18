@@ -5,8 +5,8 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## Unreleased
 
-Loss function changes. These change loss values, so training runs before and
-after them don't compare directly.
+Loss function and DTM changes. These change loss values, so training runs
+before and after them don't compare directly.
 
 ### Removed
 
@@ -21,6 +21,20 @@ after them don't compare directly.
   as `gsl`. Unlike `gsl`, whose gradient vanished for voxels the network got
   confidently wrong, it keeps a strong gradient on distant false positives. See
   [Distance-weighted cross entropy](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#distance-weighted-cross-entropy).
+- **`training.loss.params`.** Passes keyword arguments to the loss, such as
+  `{"tau_mm": 2.0}` for the SDDL losses or `{"power": 2}` for `dwce`. MIST
+  checks the names when training starts and stops on one the loss doesn't
+  accept. `--loss` with a different loss clears them. Configs without the key
+  train as before. See
+  [Loss parameters](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-parameters).
+
+### Changed
+
+- **DTMs measure distance in millimetres.** `--compute-dtms` now uses the voxel
+  spacing, so on anisotropic data a voxel on the coarse axis counts its full
+  physical length instead of 1. DTMs written by earlier versions still train;
+  run preprocessing again with `--compute-dtms` to get the new ones. With
+  `normalize_dtms: false`, values change from voxels to millimetres.
 
 ### Fixed
 

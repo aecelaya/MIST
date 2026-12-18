@@ -190,7 +190,8 @@ class BatchAugmenter:
             seed: Seed for the random parameters (offset it per rank).
             normalized_dtms: Whether DTMs are normalized to [-1, 1]
                 (preprocessing.normalize_dtms). Unnormalized DTMs hold
-                distances in voxels, which scaling has to rescale.
+                distances (in mm, or in voxels for DTMs written before MIST
+                measured them in mm), which scaling has to rescale.
         """
         self.patch_size = tuple(int(s) for s in patch_size)
         self.settings = settings
@@ -280,8 +281,8 @@ class BatchAugmenter:
         label = self._resample_labels(label, grid)
         if dtm is not None:
             dtm = self._resample(dtm, grid, mode="bilinear", padding_mode="border")
-            # One output voxel spans `factor` input voxels, so distances in
-            # voxels shrink by that factor.
+            # One output voxel spans `factor` input voxels, so distances shrink
+            # by that factor, in voxels and in mm alike.
             if not self.normalized_dtms:
                 dtm = dtm / factor
         return image, label, dtm

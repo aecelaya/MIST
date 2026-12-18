@@ -247,6 +247,10 @@ def compute_dtm(
 ) -> npt.NDArray[Any]:
     """Compute distance transform map (DTM) for a mask.
 
+    Distances are in millimetres, from the mask's voxel spacing, so they are
+    the same physical distance along every axis on anisotropic data. They are
+    negative inside each label and positive outside.
+
     Args:
         mask_sitk: Mask as a SimpleITK image.
         labels: List of labels in the dataset.
@@ -268,7 +272,7 @@ def compute_dtm(
             dtm_i = sitk.SignedMaurerDistanceMap(
                 sitk.Cast(mask, sitk.sitkUInt8),
                 squaredDistance=False,
-                useImageSpacing=False,
+                useImageSpacing=True,
             )
 
             # Normalize the DTM if necessary.
@@ -306,7 +310,9 @@ def compute_dtm(
             if normalize_dtm:
                 dtm_i = sitk.GetImageFromArray(all_ones_mask)
             else:
-                diagonal_distance = np.sqrt(mask_depth**2 + mask_width**2 + mask_height**2)
+                # The physical length of the volume's diagonal, in mm.
+                extent_mm = np.array(mask.GetSize()) * np.array(mask.GetSpacing())
+                diagonal_distance = float(np.sqrt(np.sum(extent_mm**2)))
                 dtm_i = sitk.GetImageFromArray(diagonal_distance * all_ones_mask)
 
         # Set the pixel type and spacing for the DTM.

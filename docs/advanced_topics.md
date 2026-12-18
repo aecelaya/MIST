@@ -621,7 +621,10 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     **Spacing.** Both variants read voxel spacing automatically from
     `spatial_config.target_spacing` in `config.json` — no manual parameter
     is required. The surface tolerance defaults to `tau_mm: "auto"`, which
-    sets it to `max(spacing) * 1.25`.
+    sets it to `max(spacing) * 1.25`. Set a fixed tolerance, or change the
+    safety factor, with `training.loss.params`, for example
+    `{"tau_mm": 2.0}` or `{"tau_safety_factor": 1.5}` (see
+    [Loss parameters](#loss-parameters)).
 
     **DTMs.** Neither SDDL variant uses precomputed DTMs — boundaries are
     computed directly from model predictions during training. The
@@ -630,6 +633,33 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
 The default `dice_ce` is `0.5 * (Dice + CE)`, with soft Dice (squared
 denominator) averaged over all classes, including background. Validation uses
 foreground-only Dice, whatever the training loss.
+
+### Loss parameters
+
+`training.loss.params` passes keyword arguments to the loss when it is built.
+It is empty by default, and configs without it train as before:
+
+```json
+"loss": {
+  "name": "volumetric_sddl",
+  "params": { "tau_mm": 2.0 },
+  "composite_loss_weighting": null
+}
+```
+
+| Loss              | Parameters                                                                                           |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
+| All losses        | `exclude_background` (default `false`): leave class 0 out of the Dice + CE term                      |
+| `dwce`            | `power` (default 1): exponent on the distance weights                                                |
+| `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                    |
+| `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `boundary_ksize` (default 3), `eps` |
+| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (default 0.5), `iterations`, `smooth`                      |
+
+MIST checks the names when training starts and stops with an error on a name
+the loss doesn't accept, suggesting the closest match. MIST sets the SDDL
+losses' voxel spacing itself, so `params` can't set `sddl_spacing_xyz`.
+Choosing a different loss with `--loss` clears `params`, which belonged to the
+previous loss.
 
 ### Distance-weighted cross entropy
 
@@ -671,7 +701,15 @@ You can also enable DTM computation directly in `config.json`:
 **DTM normalization.** MIST uses signed distance transforms, where interior
 voxels (inside the label region) have negative values and exterior voxels
 (outside) have positive values. The magnitude at any voxel is its distance to
-the nearest boundary, measured in voxels.
+the nearest boundary in millimetres, from the voxel spacing, so a voxel on a
+coarse axis counts its full physical length.
+
+!!! note "DTMs from earlier versions"
+
+    MIST 3.1.0 and earlier measured DTM distances in voxels, ignoring the
+    spacing, so on anisotropic data they undercounted distance along the
+    coarse axis. Those DTMs still load and train. To get distances in
+    millimetres, run preprocessing again with `--compute-dtms`.
 
 By default, MIST normalizes DTMs per label per volume by dividing interior
 distances by the largest interior distance and exterior distances by the largest
@@ -681,7 +719,7 @@ independently for each label, so a small structure and a large structure always
 produce DTMs in the same range.
 
 Without normalization, raw distances scale with structure size — a large organ
-may have interior distances in the hundreds of voxels, producing much larger
+may have interior distances of hundreds of millimetres, producing much larger
 gradients from the boundary loss term than a small lesion would. This imbalance
 can destabilize training, especially when combining boundary losses with
 region-based losses that operate on probabilities in [0, 1].

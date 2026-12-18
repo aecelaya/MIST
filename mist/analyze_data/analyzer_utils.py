@@ -359,6 +359,8 @@ def build_base_config() -> dict[str, Any]:
             "foreground_prob": 0.6,
             "loss": {
                 "name": "dice_ce",
+                # Keyword arguments for the loss, e.g. {"tau_mm": 2.0} for SDDL.
+                "params": {},
                 "composite_loss_weighting": None,
             },
             "optimizer": "adamw",

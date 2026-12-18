@@ -53,3 +53,66 @@ def test_list_registered_losses_contains_expected():
     loss_registry.register_loss(name)(DummyLoss)
     registered = loss_registry.list_registered_losses()
     assert name in registered
+
+
+class _ParentLoss(SegmentationLoss):
+    def __init__(self, smooth: float = 1.0, **kwargs):
+        super().__init__(**kwargs)
+        self.smooth = smooth
+
+    def forward(self, y_true, y_pred, **kwargs):
+        return y_pred.sum()
+
+
+class _ChildLoss(_ParentLoss):
+    def __init__(self, tau_mm: float = 2.0, *, power: float = 1.0, **kwargs):
+        super().__init__(**kwargs)
+
+
+def test_loss_param_names_walks_the_class_hierarchy():
+    """Parameters of every __init__ up the hierarchy are accepted."""
+    names = loss_registry.loss_param_names(_ChildLoss)
+    assert {"tau_mm", "power", "smooth", "exclude_background"} <= names
+    assert "kwargs" not in names and "self" not in names
+
+
+def test_loss_param_names_accepts_plain_callables():
+    def build(alpha=0.5, **kwargs):
+        return None
+
+    assert loss_registry.loss_param_names(build) == frozenset({"alpha"})
+
+
+def test_check_loss_params_accepts_known_params():
+    loss_registry.check_loss_params("child", _ChildLoss, {"tau_mm": 3.0, "smooth": 0.5})
+
+
+def test_check_loss_params_rejects_unknown_with_suggestion():
+    with pytest.raises(ValueError, match=r"'tau_m' \(did you mean 'tau_mm'\?\)"):
+        loss_registry.check_loss_params("child", _ChildLoss, {"tau_m": 3.0})
+
+
+def test_check_loss_params_rejects_reserved_names():
+    with pytest.raises(ValueError, match="MIST sets it from the config"):
+        loss_registry.check_loss_params("child", _ChildLoss, {"tau_mm": 1.0}, reserved={"tau_mm"})
+
+
+def test_check_loss_params_rejects_non_mapping():
+    with pytest.raises(ValueError, match="must be an object"):
+        loss_registry.check_loss_params("child", _ChildLoss, ["tau_mm"])
+
+
+def test_real_losses_accept_their_documented_params():
+    """The parameters the docs name for built-in losses are accepted."""
+    import mist.loss_functions  # noqa: F401  (registers the losses)
+
+    loss_registry.check_loss_params(
+        "volumetric_sddl",
+        loss_registry.get_loss("volumetric_sddl"),
+        {"tau_mm": 2.0, "tau_safety_factor": 1.5},
+        reserved={"sddl_spacing_xyz"},
+    )
+    loss_registry.check_loss_params(
+        "vessel_sddl", loss_registry.get_loss("vessel_sddl"), {"cldice_alpha": 0.3, "iterations": 5}
+    )
+    loss_registry.check_loss_params("dwce", loss_registry.get_loss("dwce"), {"power": 2.0})
