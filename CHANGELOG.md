@@ -3,6 +3,35 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
+## Unreleased
+
+Loss function changes. These change loss values, so training runs before and
+after them don't compare directly.
+
+### Removed
+
+- **Generalized surface loss (`gsl`).** Replaced by `dwce`, below. A config or
+  `--loss` that names `gsl` now fails with a message pointing to `dwce`.
+
+### Added
+
+- **Distance-weighted cross entropy (`dwce`).** Weights each voxel's cross
+  entropy by its distance to the ground-truth boundary (`|dtm| ** power`,
+  default `power` 1), normalized per sample and class. It uses the same DTMs
+  as `gsl`. Unlike `gsl`, whose gradient vanished for voxels the network got
+  confidently wrong, it keeps a strong gradient on distant false positives. See
+  [Distance-weighted cross entropy](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#distance-weighted-cross-entropy).
+
+### Fixed
+
+- `volumetric_sddl` and `vessel_sddl` now skip (sample, class) pairs whose
+  target is empty in the surface term. Before, a class absent from a patch
+  added a constant loss of 1 with no gradient.
+- `vessel_sddl` applied the scheduled alpha twice, giving weights alpha² on
+  Dice + CE, alpha(1 − alpha) on clDice and 1 − alpha on the surface term. The
+  inner clDice blend is now fixed by `cldice_alpha` (default 0.5), and alpha
+  only weights clDice against the surface term.
+
 ## 3.1.0 — 2026-12-13
 
 Zarr storage for preprocessed data, with automatic chunk and loader-worker

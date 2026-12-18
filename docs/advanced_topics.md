@@ -609,6 +609,9 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     clinically insignificant spatial errors up to a physical tolerance `tau_mm`.
     Dilation kernels are computed anisotropically from the voxel spacing so
     that the tolerance is consistent in physical millimetres across all axes.
+    The surface term averages only over (sample, class) pairs whose target is
+    non-empty; false positives in absent classes are left to the Dice + CE
+    term.
 
     - `volumetric_sddl` — Dice+CE + Surface Dice Dilation. Intended for solid
       organs and tumours.
