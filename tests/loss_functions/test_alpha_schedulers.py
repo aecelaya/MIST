@@ -125,7 +125,7 @@ class TestGetDefaultSchedulerConfig:
         assert cfg["name"] == "linear"
         assert cfg["params"]["init_pause"] == 5
         assert cfg["params"]["start_val"] == 1.0
-        assert cfg["params"]["end_val"] == 0.0
+        assert cfg["params"]["end_val"] == 0.3
 
     def test_cosine_defaults(self):
         """Cosine scheduler config contains expected default params."""
@@ -133,7 +133,7 @@ class TestGetDefaultSchedulerConfig:
         assert cfg["name"] == "cosine"
         assert cfg["params"]["init_pause"] == 5
         assert cfg["params"]["start_val"] == 1.0
-        assert cfg["params"]["end_val"] == 0.0
+        assert cfg["params"]["end_val"] == 0.3
 
     def test_constant_defaults(self):
         """Constant scheduler config contains value but not num_epochs."""
@@ -159,3 +159,18 @@ class TestGetDefaultSchedulerConfig:
         """Unknown scheduler name raises ValueError."""
         with pytest.raises(ValueError, match="Unknown scheduler"):
             get_default_scheduler_config("nonexistent")
+
+
+@pytest.mark.parametrize("cls", [LinearScheduler, CosineScheduler])
+def test_default_schedule_ends_at_the_floor(cls):
+    """By default alpha decays to 0.3, not 0, so Dice + CE keeps some weight."""
+    scheduler = cls(num_epochs=20)
+    assert scheduler(0) == 1.0
+    assert scheduler(19) == pytest.approx(0.3)
+    assert min(scheduler(e) for e in range(20)) == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("cls", [LinearScheduler, CosineScheduler])
+def test_explicit_zero_end_val_still_allowed(cls):
+    """Configs that ask for end_val 0 still get it."""
+    assert cls(num_epochs=20, end_val=0.0)(19) == pytest.approx(0.0)

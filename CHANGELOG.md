@@ -30,6 +30,11 @@ before and after them don't compare directly.
 
 ### Changed
 
+- **Decaying alpha schedules end at 0.3.** `linear` and `cosine` now default to
+  `end_val: 0.3` instead of 0, so Dice + CE keeps some weight in composite
+  losses to the end of training. Driving it to 0 under-segmented small
+  structures in tests. Configs that already store `end_val` are unchanged; set
+  `end_val: 0.0` for the old default.
 - **DTMs measure distance in millimetres.** `--compute-dtms` now uses the voxel
   spacing, so on anisotropic data a voxel on the coarse axis counts its full
   physical length instead of 1. DTMs written by earlier versions still train;

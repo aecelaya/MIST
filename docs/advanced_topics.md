@@ -743,11 +743,11 @@ The composite losses in MIST are: `bl`, `hdos`, `dwce`, `cldice`,
 
 MIST supports three schedules for $\alpha$:
 
-| Schedule | `name`     | Description                                                                                                                    |
-| -------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Constant | `constant` | Fixed $\alpha$ throughout training. Default `value: 0.5`.                                                                      |
-| Linear   | `linear`   | Linearly interpolates from `start_val` to `end_val` over training, with an optional `init_pause` (epochs) before decay begins. |
-| Cosine   | `cosine`   | Cosine-shaped decay from `start_val` to `end_val`, with an optional `init_pause`. Smoother than linear.                        |
+| Schedule | `name`     | Description                                                                                                                                                |
+| -------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Constant | `constant` | Fixed $\alpha$ throughout training. Default `value: 0.5`.                                                                                                  |
+| Linear   | `linear`   | Linearly interpolates from `start_val` (default 1.0) to `end_val` (default 0.3) over training, with an optional `init_pause` (epochs) before decay begins. |
+| Cosine   | `cosine`   | Cosine-shaped decay from `start_val` to `end_val`, with the same defaults and an optional `init_pause`. Smoother than linear.                              |
 
 **When to use scheduling.** With normalized DTMs (the default), the boundary
 term is well-scaled from epoch 0, so a constant $\alpha$ is usually sufficient
@@ -803,7 +803,7 @@ both terms):
     "params": {
       "init_pause": 5,
       "start_val": 1.0,
-      "end_val": 0.0
+      "end_val": 0.3
     }
   }
 }
@@ -817,7 +817,7 @@ both terms):
     "params": {
       "init_pause": 5,
       "start_val": 1.0,
-      "end_val": 0.0
+      "end_val": 0.3
     }
   }
 }
@@ -826,6 +826,15 @@ both terms):
 The `--composite-loss-weighting` CLI flag accepts the schedule name and
 automatically writes the full default parameter set to `config.json`. Fine-tune
 the parameters afterward by editing `config.json` directly.
+
+!!! note "`end_val` — keeping a floor under the region term"
+
+    $\alpha$ weights Dice + CE in every composite loss. The `linear` and
+    `cosine` schedules end at `end_val: 0.3` by default, so Dice + CE keeps
+    some weight to the end of training. With `end_val: 0`, the last epochs
+    train on the boundary or topology term alone; in small tests every
+    distance-weighted loss then under-segmented small structures. Set
+    `end_val: 0.0` explicitly to get the old behavior.
 
 !!! note "`init_pause` — holding the start value before decay begins"
 

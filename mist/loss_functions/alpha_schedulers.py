@@ -52,6 +52,13 @@ class ConstantScheduler(AlphaScheduler):
         return self.value
 
 
+# Default floor for decaying schedules. Alpha weights the region term (Dice + CE)
+# in every composite loss. Decaying it to 0 leaves only the boundary or topology
+# term, and in small CPU tests every distance-weighted loss then under-segmented
+# small structures. Ending at 0.3 keeps the region term in play.
+DEFAULT_END_VAL = 0.3
+
+
 class LinearScheduler(AlphaScheduler):
     """Linearly interpolates alpha from a start value to an end value.
 
@@ -71,7 +78,7 @@ class LinearScheduler(AlphaScheduler):
         num_epochs: int,
         init_pause: int = 5,
         start_val: float = 1.0,
-        end_val: float = 0.0,
+        end_val: float = DEFAULT_END_VAL,
     ):
         """Initializes the LinearScheduler.
 
@@ -82,7 +89,8 @@ class LinearScheduler(AlphaScheduler):
                 decay begins at epoch init_pause + 1. Defaults to 5, meaning
                 the first 6 epochs (0–5) hold start_val.
             start_val: The starting alpha value. Defaults to 1.0.
-            end_val: The target alpha value after decay. Defaults to 0.0.
+            end_val: The target alpha value after decay. Defaults to
+                DEFAULT_END_VAL (0.3), so the region term keeps some weight.
         """
         self.num_epochs = num_epochs
         self.start_val = start_val
@@ -127,7 +135,7 @@ class CosineScheduler(AlphaScheduler):
         num_epochs: int,
         init_pause: int = 5,
         start_val: float = 1.0,
-        end_val: float = 0.0,
+        end_val: float = DEFAULT_END_VAL,
     ):
         """Initializes the CosineScheduler.
 
@@ -138,7 +146,8 @@ class CosineScheduler(AlphaScheduler):
                 decay begins at epoch init_pause + 1. Defaults to 5, meaning
                 the first 6 epochs (0–5) hold start_val.
             start_val: The starting alpha value. Defaults to 1.0.
-            end_val: The target alpha value after decay. Defaults to 0.0.
+            end_val: The target alpha value after decay. Defaults to
+                DEFAULT_END_VAL (0.3), so the region term keeps some weight.
         """
         self.num_epochs = num_epochs
         self.start_val = start_val
@@ -192,7 +201,7 @@ def get_default_scheduler_config(name: str) -> dict[str, Any]:
 
         >>> get_default_scheduler_config("linear")
         {"name": "linear", "params": {
-            "init_pause": 5, "start_val": 1.0, "end_val": 0.0}}
+            "init_pause": 5, "start_val": 1.0, "end_val": 0.3}}
     """
     if name not in ALPHA_SCHEDULER_REGISTRY:
         raise ValueError(
