@@ -1,14 +1,37 @@
 """Surface Dice Dilation Losses (Volumetric & Vessel variants).
 
-This module implements the Surface Dice Dilation Loss (SDDL) family.
-These losses are designed to tolerate clinically insignificant spatial errors
-by measuring overlap between *dilated* boundaries rather than exact pixels.
+The surface term rewards what Normalized Surface Dice (NSD) measures: a
+predicted surface within a physical tolerance ``tau_mm`` of the true one. It
+dilates the *target* surface into a tolerance band and splits the volume in
+two:
+
+    B = dilate_tau(boundary(T))       (band: within tau of the target surface)
+    F = everything else               (far: more than tau from it)
+
+    L_surf = BandDice + far_weight * FarBCE
+
+    BandDice = 1 - 2 * sum_B(p * t) / (sum_B(p) + sum_B(t))
+    FarBCE   = mean over F of BCE(p, t)
+
+per foreground class and sample. BandDice places the surface inside the band.
+FarBCE penalizes the errors NSD counts as misses: stray false positives and
+missed regions more than tau from the surface, including false positives in a
+class absent from the patch.
+
+The band is computed from the target only, with no gradient through it, and
+the dilation uses an ellipsoid of radius ``tau_mm`` in millimetres, so the
+tolerance is the same physical distance along every axis. Every voxel's
+gradient is then close to ``p - t``: it never points the wrong way and does
+not vanish for confidently wrong voxels. An earlier version took the Dice of
+dilated soft boundaries of the prediction, ``p - erode(p)``; its min/max
+pooling sent part of the gradient the wrong way and saturated on confident
+errors.
 
 The module provides two variants:
 1. VolumetricSDDL: For blob-like structures (tumors, organs).
-   Combines Dice+CE with Surface Tolerance.
+   Combines Dice+CE with the surface term.
 2. VesselSDDL: For tubular structures (vessels, ducts).
-   Combines clDice (Topology) with Surface Tolerance.
+   Combines clDice (topology) with the surface term.
 
 Implementation Note:
     We use the "Composition over Inheritance" pattern for the surface logic
@@ -25,36 +48,25 @@ from torch import nn
 from torch.nn import functional as F
 
 from mist.loss_functions.loss_registry import register_loss
+from mist.loss_functions.loss_utils import get_one_hot, log1mexp
 from mist.loss_functions.losses.cl_dice import CLDice
 from mist.loss_functions.losses.dice_cross_entropy import DiceCELoss
 
 
-class SurfaceDilationLogic(nn.Module):
-    """Logic module for Surface Dice Dilation.
-
-    This module implements the "Dice of Dilated Boundaries" surrogate:
-        S_hat = 2 * |D(∂P) ∩ D(∂T)| / (|D(∂P)| + |D(∂T)|)
-
-    Where:
-        - ∂P, ∂T are soft boundaries (Prediction, Target).
-        - D(.) is an anisotropic dilation based on physical tolerance `tau_mm`.
-
-    Key Responsibilities:
-    1. Calculating anisotropic kernels based on voxel spacing.
-    2. Mapping spacing ``(sx, sy, sz)`` onto MIST's ``(B, C, X, Y, Z)`` tensors.
-    3. Performing differentiable morphological operations.
+class SurfaceBandLogic(nn.Module):
+    """Surface term: Dice in a tolerance band around the target surface plus
+    cross-entropy beyond it.
 
     Attributes:
-        boundary_ksize: The kernel size used for soft boundary extraction
-            (gradient computation via erosion).
-        eps: Small constant for numerical stability to avoid division by zero.
         spacing_xyz: The physical voxel spacing in millimeters, stored as
-            (sx, sy, sz).
-        tau_mm: The final resolved physical surface tolerance in mm. If
-            initialized with "auto", this holds the calculated value.
-        kxkykz: The pre-calculated kernel sizes for anisotropic dilation,
-            corresponding to dimensions (x, y, z), matching tensor dims
-            (2, 3, 4) in MIST's (B, C, X, Y, Z) layout.
+            (sx, sy, sz), matching tensor dims (2, 3, 4) in MIST's
+            (B, C, X, Y, Z) layout.
+        tau_mm: The resolved surface tolerance in mm. If initialized with
+            "auto", this holds the calculated value.
+        far_weight: Weight of the cross-entropy term beyond the band.
+        eps: Small constant for numerical stability.
+        band_kernel: Binary ellipsoid of radius ``tau_mm`` (in voxels per
+            axis), shape (1, 1, kx, ky, kz), used to dilate the target surface.
     """
 
     def __init__(
@@ -62,169 +74,136 @@ class SurfaceDilationLogic(nn.Module):
         spacing_xyz: Sequence[float],
         tau_mm: float | str,
         tau_safety_factor: float,
-        boundary_ksize: int,
+        far_weight: float,
         eps: float,
     ):
-        """Initialize the Surface Dilation logic.
+        """Initialize the surface band logic.
 
         Args:
             spacing_xyz: Tuple of (sx, sy, sz) voxel spacing in mm.
-                Must correspond to the (Width, Height, Depth) dimensions.
             tau_mm: Physical surface tolerance in mm.
                 - If float: Uses that specific tolerance.
-                - If "auto": Calculates tolerance as max(spacing) * safety_factor.
-            tau_safety_factor: Multiplier for auto-tolerance calculation.
-                Defaults to 1.25 (125% of the coarsest voxel dimension) to ensure
-                the kernel never collapses to 1 pixel on coarse axes.
-            boundary_ksize: Odd kernel size for soft boundary extraction (gradient).
+                - If "auto": max(spacing) * tau_safety_factor.
+            tau_safety_factor: Multiplier for the auto tolerance.
+            far_weight: Weight of the cross-entropy term beyond the band.
+                Must be non-negative.
             eps: Numerical stability constant.
+
+        Raises:
+            ValueError: If spacing_xyz is not three positive numbers, or
+                far_weight is negative, or tau_mm is not positive.
         """
         super().__init__()
-        self.boundary_ksize = int(boundary_ksize)
-        self.eps = float(eps)
-
         if len(spacing_xyz) != 3:
             raise ValueError(f"sddl_spacing_xyz must be a 3-tuple (sx, sy, sz), got {spacing_xyz}")
         self.spacing_xyz = tuple(float(s) for s in spacing_xyz)
+        if min(self.spacing_xyz) <= 0:
+            raise ValueError(f"sddl_spacing_xyz must be positive, got {spacing_xyz}")
+        if far_weight < 0:
+            raise ValueError(f"far_weight must be non-negative, got {far_weight}.")
+        self.far_weight = float(far_weight)
+        self.eps = float(eps)
 
-        # --- Auto Tolerance Logic ---
+        max_spacing = max(self.spacing_xyz)
         if isinstance(tau_mm, str) and tau_mm.lower() == "auto":
-            # Heuristic: We cannot be more precise than our coarsest axis.
-            base_tau = max(self.spacing_xyz)
-            self.tau_mm = base_tau * float(tau_safety_factor)
+            self.tau_mm = max_spacing * float(tau_safety_factor)
         else:
             self.tau_mm = float(tau_mm)
-            max_spacing = max(self.spacing_xyz)
             if self.tau_mm < max_spacing:
                 warnings.warn(
-                    f"[SDDL] tau_mm ({self.tau_mm:.2f}) < "
-                    f"max spacing ({max_spacing:.2f}). Dilation may be "
-                    "suboptimal (clamped to 1 voxel in coarse axis).",
+                    f"[SDDL] tau_mm ({self.tau_mm:.2f}) < max spacing "
+                    f"({max_spacing:.2f}). The tolerance band has no extent "
+                    "along the coarse axis.",
                     UserWarning,
                     stacklevel=2,
                 )
+        if self.tau_mm <= 0:
+            raise ValueError(f"tau_mm must be positive, got {self.tau_mm}.")
 
-        # Pre-calculate kernels immediately.
-        self.kxkykz = self._get_kernel_sizes(self.tau_mm, self.spacing_xyz)
-
-    def _get_kernel_sizes(
-        self, tau: float, spacing: tuple[float, float, float]
-    ) -> tuple[int, int, int]:
-        """Calculate odd kernel sizes (kx, ky, kz) based on physical spacing.
-
-        Calculates radius = ceil(tau / spacing) and kernel = 2 * radius + 1.
-        """
-        sx, sy, sz = spacing
-        # Avoid division by zero
-        sx, sy, sz = max(1e-12, sx), max(1e-12, sy), max(1e-12, sz)
-
-        rx = math.ceil(tau / sx)
-        ry = math.ceil(tau / sy)
-        rz = math.ceil(tau / sz)
-
-        # Kernel size is 2 * radius + 1
-        return (
-            2 * max(0, int(rx)) + 1,
-            2 * max(0, int(ry)) + 1,
-            2 * max(0, int(rz)) + 1,
+        self.register_buffer(
+            "band_kernel", self._ellipsoid_kernel(self.tau_mm, self.spacing_xyz), persistent=False
         )
 
-    def _soft_boundary(self, p: torch.Tensor) -> torch.Tensor:
-        """Compute soft morphological boundary: p - Erode(p).
+    @staticmethod
+    def _ellipsoid_kernel(tau: float, spacing: tuple[float, float, float]) -> torch.Tensor:
+        """Binary kernel of the voxel offsets whose physical length is <= tau."""
+        axes = []
+        for s in spacing:
+            r = math.floor(tau / s + 1e-6)
+            axes.append(torch.arange(-r, r + 1, dtype=torch.float32) * s)
+        gx, gy, gz = torch.meshgrid(*axes, indexing="ij")
+        ball = (gx**2 + gy**2 + gz**2) <= tau**2 * (1 + 1e-6)
+        return ball.float()[None, None]
 
-        Implemented as p - (-MaxPool(-p)) to remain differentiable.
-        """
-        if self.boundary_ksize <= 0:
-            return torch.zeros_like(p)
+    def tolerance_band(self, y_onehot: torch.Tensor) -> torch.Tensor:
+        """Voxels within tau_mm of the target surface, per class.
 
-        padding = self.boundary_ksize // 2
-        # Erode(p) = -MaxPool3d(-p)
-        eroded = -F.max_pool3d(-p, kernel_size=self.boundary_ksize, stride=1, padding=padding)
-        return p - eroded
-
-    def _soft_dilation_xyz(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply anisotropic soft dilation using pre-calculated xyz kernels.
-
-        MIST's 5D tensors follow ``(B, C, X, Y, Z)`` axis order (see
-        ``sitk_io.array_from_image``, ``generic_loader._to_channels_first``,
-        and ``tta.transforms``), matching ``target_spacing`` / ``spacing_xyz``
-        order ``(sx, sy, sz)``:
-            - Dim 2 (X) <- kx
-            - Dim 3 (Y) <- ky
-            - Dim 4 (Z) <- kz
-        """
-        kx, ky, kz = self.kxkykz
-
-        return F.max_pool3d(
-            x,
-            kernel_size=(kx, ky, kz),
-            stride=1,
-            padding=(kx // 2, ky // 2, kz // 2),
-        )
-
-    def forward(
-        self,
-        y_true: torch.Tensor,
-        y_pred: torch.Tensor,
-        exclude_background: bool,
-    ) -> torch.Tensor:
-        """Compute the Surface Dice Dilation Loss component.
+        The surface is the set of voxels with a 6-neighbour of the other side
+        (both sides of the interface). Patch edges are not surfaces.
 
         Args:
-            y_true: Ground Truth One-Hot tensor (B, C, H, W, D).
-            y_pred: Prediction Softmax Probabilities (B, C, H, W, D).
-            exclude_background: Whether to drop channel 0 before calculation.
+            y_onehot: One-hot target (B, C, X, Y, Z).
 
         Returns:
-            Scalar loss: 1.0 - mean(SurfaceDice) over the (sample, class)
-            pairs whose target is non-empty. Pairs with an empty target are
-            left out: the score is undefined there (0/0), and counting it as
-            0 adds a constant loss of 1 with no gradient. False positives in
-            absent classes are left to the volumetric (Dice+CE) term. If no
-            pair has a non-empty target, the loss is zero.
+            Binary band of the same shape, float32.
         """
-        # Strip background if preprocess() hasn't already removed it.
-        # When exclude_background=False, preprocess() kept all channels, so
-        # we remove channel 0 here. When exclude_background=True, preprocess()
-        # already stripped it, so no further slicing is needed.
-        if not exclude_background:
-            y_true = y_true[:, 1:, :, :, :]
-            y_pred = y_pred[:, 1:, :, :, :]
+        with torch.no_grad(), torch.autocast(device_type=y_onehot.device.type, enabled=False):
+            y = y_onehot.float()
+            dilated = F.max_pool3d(y, kernel_size=3, stride=1, padding=1)
+            eroded = -F.max_pool3d(-y, kernel_size=3, stride=1, padding=1)
+            surface = dilated - eroded
+            b, c = y.shape[:2]
+            kernel = self.band_kernel.to(device=y.device, dtype=y.dtype)
+            pad = tuple(k // 2 for k in kernel.shape[2:])
+            hits = F.conv3d(surface.reshape(b * c, 1, *y.shape[2:]), kernel, padding=pad)
+            return (hits > 0.5).float().reshape(y.shape)
 
-        # 1. Soft boundaries.
-        partial_p = self._soft_boundary(y_pred)
-        partial_t = self._soft_boundary(y_true)
+    def forward(self, y_true: torch.Tensor, y_pred: torch.Tensor) -> torch.Tensor:
+        """Compute the surface term over the foreground classes.
 
-        # 2. Anisotropic dilation.
-        dilated_p = self._soft_dilation_xyz(partial_p)
-        dilated_t = self._soft_dilation_xyz(partial_t)
+        Args:
+            y_true: Ground-truth labels (B, 1, X, Y, Z).
+            y_pred: Logits (B, C, X, Y, Z).
 
-        # 3. Dice score (sum over spatial dims D, H, W).
-        spatial_dims = (2, 3, 4)
-        overlap = (dilated_p * dilated_t).sum(dim=spatial_dims)
-        union = dilated_p.sum(dim=spatial_dims) + dilated_t.sum(dim=spatial_dims)
+        Returns:
+            Scalar loss. The band Dice averages over the (sample, class)
+            pairs whose target has a surface in the patch; the far term
+            averages over all pairs.
+        """
+        n_classes = y_pred.shape[1]
+        y = get_one_hot(y_true, n_classes)[:, 1:]
+        log_p = F.log_softmax(y_pred.float(), dim=1)[:, 1:]
+        p = log_p.exp()
 
-        s_hat = (2.0 * overlap) / (union + self.eps)
+        band = self.tolerance_band(y)
+        far = 1.0 - band
+        dims = (2, 3, 4)
 
-        # 4. Average 1 - S only over (sample, class) pairs with a non-empty
-        # target. Branch-free (no host sync), and zero when none are valid.
-        valid = (y_true.sum(dim=spatial_dims) > 0).to(s_hat.dtype)
-        n_valid = valid.sum()
-        return ((1.0 - s_hat) * valid).sum() / n_valid.clamp_min(1.0)
+        # Band Dice, skipping pairs with no target surface (empty band).
+        inter = torch.sum(band * p * y, dim=dims)
+        denom = torch.sum(band * p, dim=dims) + torch.sum(band * y, dim=dims)
+        valid = (band.sum(dim=dims) > 0).to(p.dtype)
+        band_dice = 1.0 - 2.0 * inter / (denom + self.eps)
+        band_loss = (band_dice * valid).sum() / valid.sum().clamp_min(1.0)
+
+        # Mean binary cross-entropy beyond the band.
+        bce = -(y * log_p + (1.0 - y) * log1mexp(log_p))
+        far_loss = torch.sum(far * bce, dim=dims) / far.sum(dim=dims).clamp_min(1.0)
+
+        return band_loss + self.far_weight * far_loss.mean()
 
 
 @register_loss(name="volumetric_sddl")
 class VolumetricSDDL(DiceCELoss):
-    """Combined Volumetric (Dice+CE) + Surface Dice Dilation Loss.
+    """Combined Volumetric (Dice+CE) + surface tolerance loss.
 
     Designed for solid organs and tumors (Liver, Kidney, HCC).
 
     Formula:
-        Loss = alpha * (Dice + CE) + (1 - alpha) * SurfaceDice
+        Loss = alpha * (Dice + CE) + (1 - alpha) * L_surf
 
     Attributes:
-        surface_logic (SurfaceDilationLogic): The helper module that handles
-            the anisotropic dilation and surface overlap calculation.
+        surface_logic (SurfaceBandLogic): Computes the surface term.
     """
 
     def __init__(
@@ -232,31 +211,27 @@ class VolumetricSDDL(DiceCELoss):
         sddl_spacing_xyz: Sequence[float],
         tau_mm: float | str = "auto",
         tau_safety_factor: float = 1.25,
-        boundary_ksize: int = 3,
+        far_weight: float = 1.0,
         eps: float = 1e-6,
         **kwargs,
     ):
         """Initialize Volumetric SDDL.
 
         Args:
-            sddl_spacing_xyz: (sx, sy, sz) voxel spacing in mm.
-                Named specifically to catch injection from the Trainer.
+            sddl_spacing_xyz: (sx, sy, sz) voxel spacing in mm. MIST sets it
+                from spatial_config.target_spacing.
             tau_mm: Tolerance in mm, or "auto" (default).
             tau_safety_factor: Multiplier if tau_mm="auto".
-            boundary_ksize: Kernel size for boundary extraction.
+            far_weight: Weight of the cross-entropy term beyond the band.
             eps: Numerical stability constant.
-            **kwargs: Arguments passed to DiceCELoss (e.g., exclude_background,
-                lambda_ce, lambda_dice).
+            **kwargs: Arguments passed to DiceCELoss (e.g., exclude_background).
         """
-        # 1. Initialize Parent (DiceCELoss) normally
         super().__init__(**kwargs)
-
-        # 2. Instantiate Surface Logic via Composition (Submodule)
-        self.surface_logic = SurfaceDilationLogic(
+        self.surface_logic = SurfaceBandLogic(
             spacing_xyz=sddl_spacing_xyz,
             tau_mm=tau_mm,
             tau_safety_factor=tau_safety_factor,
-            boundary_ksize=boundary_ksize,
+            far_weight=far_weight,
             eps=eps,
         )
 
@@ -264,41 +239,30 @@ class VolumetricSDDL(DiceCELoss):
         """Compute the combined loss.
 
         Args:
-            y_true: Ground Truth (B, 1, H, W, D).
-            y_pred: Logits (B, C, H, W, D).
-            **kwargs: Must contain 'alpha' (float) to control weighting.
-                      Defaults to 0.5 if not present.
+            y_true: Ground Truth (B, 1, X, Y, Z).
+            y_pred: Logits (B, C, X, Y, Z).
+            **kwargs: May contain 'alpha' (float), the Dice+CE weight.
+                Defaults to 0.5.
 
         Returns:
             Weighted loss scalar.
         """
         alpha = kwargs.get("alpha", 0.5)
-
-        # Volumetric Loss (Dice + CE)
         loss_vol = super().forward(y_true, y_pred, **kwargs)
-
-        # Optimization: Skip surface calculation if alpha is 1.0
         if alpha >= 1.0:
             return loss_vol
-
-        # Surface Loss
-        # Preprocess: y_true -> OneHot, y_pred -> Softmax
-        y_true_oh, y_pred_prob = self.preprocess(y_true, y_pred)
-
-        # Call the submodule
-        loss_surf = self.surface_logic(y_true_oh, y_pred_prob, self.exclude_background)
-
+        loss_surf = self.surface_logic(y_true, y_pred)
         return alpha * loss_vol + (1.0 - alpha) * loss_surf
 
 
 @register_loss(name="vessel_sddl")
 class VesselSDDL(CLDice):
-    """Combined Vessel Topology (CLDice) + Surface Dice Dilation Loss.
+    """Combined Vessel Topology (CLDice) + surface tolerance loss.
 
     Designed for thin, tubular structures (Vessels, Ducts, Nerves).
 
     Formula:
-        Loss = alpha * CLDice_Composite + (1 - alpha) * SurfaceDice
+        Loss = alpha * CLDice_Composite + (1 - alpha) * L_surf
 
     Where CLDice_Composite is:
         cldice_alpha * (Dice+CE) + (1 - cldice_alpha) * clDice (Topology)
@@ -308,8 +272,7 @@ class VesselSDDL(CLDice):
 
     Attributes:
         cldice_alpha: Fixed Dice+CE weight inside the CLDice composite.
-        surface_logic (SurfaceDilationLogic): The helper module that handles
-            the anisotropic dilation and surface overlap calculation.
+        surface_logic (SurfaceBandLogic): Computes the surface term.
     """
 
     def __init__(
@@ -317,7 +280,7 @@ class VesselSDDL(CLDice):
         sddl_spacing_xyz: Sequence[float],
         tau_mm: float | str = "auto",
         tau_safety_factor: float = 1.25,
-        boundary_ksize: int = 3,
+        far_weight: float = 1.0,
         eps: float = 1e-6,
         cldice_alpha: float = 0.5,
         **kwargs,
@@ -328,23 +291,20 @@ class VesselSDDL(CLDice):
             sddl_spacing_xyz: (sx, sy, sz) voxel spacing in mm.
             tau_mm: Tolerance in mm, or "auto".
             tau_safety_factor: Multiplier if tau_mm="auto".
-            boundary_ksize: Kernel size for boundary extraction.
+            far_weight: Weight of the cross-entropy term beyond the band.
             eps: Numerical stability constant.
             cldice_alpha: Dice+CE weight inside the CLDice composite. The
                 scheduled alpha is not passed through to CLDice, so it is not
                 applied twice.
             **kwargs: Arguments passed to CLDice (e.g., iterations, smooth).
         """
-        # 1. Initialize Parent (CLDice) normally
         super().__init__(**kwargs)
         self.cldice_alpha = float(cldice_alpha)
-
-        # 2. Instantiate Surface Logic via Composition
-        self.surface_logic = SurfaceDilationLogic(
+        self.surface_logic = SurfaceBandLogic(
             spacing_xyz=sddl_spacing_xyz,
             tau_mm=tau_mm,
             tau_safety_factor=tau_safety_factor,
-            boundary_ksize=boundary_ksize,
+            far_weight=far_weight,
             eps=eps,
         )
 
@@ -352,27 +312,18 @@ class VesselSDDL(CLDice):
         """Compute the combined loss.
 
         Args:
-            y_true: Ground Truth (B, 1, H, W, D).
-            y_pred: Logits (B, C, H, W, D).
-            **kwargs: Must contain 'alpha' (float) to control weighting.
-                      Defaults to 0.5 if not present.
+            y_true: Ground Truth (B, 1, X, Y, Z).
+            y_pred: Logits (B, C, X, Y, Z).
+            **kwargs: May contain 'alpha' (float), the CLDice composite
+                weight. Defaults to 0.5.
 
         Returns:
             Weighted loss scalar.
         """
         alpha = kwargs.get("alpha", 0.5)
-
-        # Vessel Loss (CLDice + Dice + CE) with its own fixed inner weighting.
         cl_kwargs = {**kwargs, "alpha": self.cldice_alpha}
         loss_cl = super().forward(y_true, y_pred, **cl_kwargs)
-
         if alpha >= 1.0:
             return loss_cl
-
-        # Surface Loss
-        y_true_oh, y_pred_prob = self.preprocess(y_true, y_pred)
-
-        # Call the submodule
-        loss_surf = self.surface_logic(y_true_oh, y_pred_prob, self.exclude_background)
-
+        loss_surf = self.surface_logic(y_true, y_pred)
         return alpha * loss_cl + (1.0 - alpha) * loss_surf

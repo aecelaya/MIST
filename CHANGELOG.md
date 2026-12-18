@@ -30,6 +30,15 @@ before and after them don't compare directly.
 
 ### Changed
 
+- **New surface term for `volumetric_sddl` and `vessel_sddl`.** It now takes
+  Dice inside a tolerance band of `tau_mm` around the ground-truth surface and
+  mean cross entropy beyond it, instead of the Dice of dilated soft boundaries
+  of the prediction. The old term pushed 5–10% of its gradient the wrong way
+  and lost its gradient on confident errors; the new one does neither, also
+  penalizes false positives in absent classes, and runs about 20% faster in
+  small CPU tests. The band is an ellipsoid in millimetres. `boundary_ksize`
+  is gone; `far_weight` (default 1) weights the term beyond the band. See
+  [Loss functions](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-functions).
 - **Decaying alpha schedules end at 0.3.** `linear` and `cosine` now default to
   `end_val: 0.3` instead of 0, so Dice + CE keeps some weight in composite
   losses to the end of training. Driving it to 0 under-segmented small
@@ -43,9 +52,6 @@ before and after them don't compare directly.
 
 ### Fixed
 
-- `volumetric_sddl` and `vessel_sddl` now skip (sample, class) pairs whose
-  target is empty in the surface term. Before, a class absent from a patch
-  added a constant loss of 1 with no gradient.
 - `vessel_sddl` applied the scheduled alpha twice, giving weights alpha² on
   Dice + CE, alpha(1 − alpha) on clDice and 1 − alpha on the surface term. The
   inner clDice blend is now fixed by `cldice_alpha` (default 0.5), and alpha

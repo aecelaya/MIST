@@ -6,17 +6,8 @@ import torch
 from torch.nn import functional as F
 
 from mist.loss_functions.loss_registry import register_loss
+from mist.loss_functions.loss_utils import log1mexp
 from mist.loss_functions.losses.dice_cross_entropy import DiceCELoss
-
-
-def _log1mexp(x: torch.Tensor) -> torch.Tensor:
-    """Numerically stable log(1 - exp(x)) for x <= 0."""
-    x = x.clamp(max=-1e-7)
-    return torch.where(
-        x > -0.6931471805599453,  # -log(2)
-        torch.log(-torch.expm1(x)),
-        torch.log1p(-torch.exp(x)),
-    )
 
 
 @register_loss(name="dwce")
@@ -113,7 +104,7 @@ class DistanceWeightedCELoss(DiceCELoss):
         if not self.exclude_background:
             y_true_onehot = y_true_onehot[:, 1:]
         log_p = F.log_softmax(y_pred.float(), dim=1)[:, 1:]
-        log_not_p = _log1mexp(log_p)
+        log_not_p = log1mexp(log_p)
         weights = dtm[:, 1:].float().abs() ** self.power
 
         bce = -(y_true_onehot * log_p + (1.0 - y_true_onehot) * log_not_p)

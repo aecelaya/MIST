@@ -604,18 +604,25 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     validated against a published benchmark and the API is subject to change.
     Use `dice_ce` as a baseline before trying these.
 
-    **What they do.** Both losses measure overlap between *dilated* predicted
-    and ground-truth boundaries rather than exact voxel boundaries, tolerating
-    clinically insignificant spatial errors up to a physical tolerance `tau_mm`.
-    Dilation kernels are computed anisotropically from the voxel spacing so
-    that the tolerance is consistent in physical millimetres across all axes.
-    The surface term averages only over (sample, class) pairs whose target is
-    non-empty; false positives in absent classes are left to the Dice + CE
-    term.
+    **What they do.** Both losses add a surface term that rewards what
+    Normalized Surface Dice measures: a predicted surface within a physical
+    tolerance `tau_mm` of the true one. The term dilates the ground-truth
+    surface into a tolerance band, an ellipsoid of radius `tau_mm` in
+    millimetres, and splits each foreground class in two:
 
-    - `volumetric_sddl` — Dice+CE + Surface Dice Dilation. Intended for solid
+    - **Inside the band:** Dice between prediction and ground truth, which
+      places the surface.
+    - **Beyond the band:** mean binary cross entropy, weighted by
+      `far_weight` (default 1), which penalizes stray false positives and
+      missed regions more than `tau_mm` from the surface. This includes false
+      positives in a class absent from the patch.
+
+    The band comes from the ground truth alone, so every voxel's gradient
+    pushes it toward its true class and stays strong for confident errors.
+
+    - `volumetric_sddl` — Dice+CE + the surface term. Intended for solid
       organs and tumours.
-    - `vessel_sddl` — clDice + Surface Dice Dilation. Intended for thin,
+    - `vessel_sddl` — clDice + the surface term. Intended for thin,
       branching structures such as vessels or airways.
 
     **Spacing.** Both variants read voxel spacing automatically from
@@ -624,11 +631,13 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     sets it to `max(spacing) * 1.25`. Set a fixed tolerance, or change the
     safety factor, with `training.loss.params`, for example
     `{"tau_mm": 2.0}` or `{"tau_safety_factor": 1.5}` (see
-    [Loss parameters](#loss-parameters)).
+    [Loss parameters](#loss-parameters)). On anisotropic data the automatic
+    tolerance follows the coarse axis, so in-plane errors smaller than it
+    get no surface gradient; at spacing (0.8, 0.8, 3) mm it is 3.75 mm.
 
-    **DTMs.** Neither SDDL variant uses precomputed DTMs — boundaries are
-    computed directly from model predictions during training. The
-    `--compute-dtms` flag is not required.
+    **DTMs.** Neither SDDL variant uses precomputed DTMs — the band is
+    computed from the ground truth during training. The `--compute-dtms` flag
+    is not required.
 
 The default `dice_ce` is `0.5 * (Dice + CE)`, with soft Dice (squared
 denominator) averaged over all classes, including background. Validation uses
@@ -647,13 +656,13 @@ It is empty by default, and configs without it train as before:
 }
 ```
 
-| Loss              | Parameters                                                                                           |
-| ----------------- | ---------------------------------------------------------------------------------------------------- |
-| All losses        | `exclude_background` (default `false`): leave class 0 out of the Dice + CE term                      |
-| `dwce`            | `power` (default 1): exponent on the distance weights                                                |
-| `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                    |
-| `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `boundary_ksize` (default 3), `eps` |
-| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (default 0.5), `iterations`, `smooth`                      |
+| Loss              | Parameters                                                                                         |
+| ----------------- | -------------------------------------------------------------------------------------------------- |
+| All losses        | `exclude_background` (default `false`): leave class 0 out of the Dice + CE term                    |
+| `dwce`            | `power` (default 1): exponent on the distance weights                                              |
+| `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                  |
+| `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `far_weight` (default 1.0), `eps` |
+| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (default 0.5), `iterations`, `smooth`                    |
 
 MIST checks the names when training starts and stops with an error on a name
 the loss doesn't accept, suggesting the closest match. MIST sets the SDDL
@@ -776,8 +785,8 @@ is `null` or set to `constant` with no explicit `value`.
 | `hdos`                             | (Dice + CE) + One-sided Hausdorff            |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
 | `dwce`                             | (Dice + CE) + Distance-weighted CE           |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
 | `cldice`                           | (Dice + CE) + Soft skeleton (topology)       |            No             |       0.5        | **Recommended** — skeleton term is unreliable early in training; a linear or cosine schedule lets Dice + CE dominate until predictions stabilize.                                            |
-| `volumetric_sddl` _(experimental)_ | (Dice + CE) + Surface Dice Dilation          |            No             |       0.5        | May help — boundary term can be noisier early in training.                                                                                                                                   |
-| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + Surface Dice Dilation |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: $\alpha$ only sets the outer surface blend; the inner clDice blend is fixed at `cldice_alpha` (0.5).    |
+| `volumetric_sddl` _(experimental)_ | (Dice + CE) + surface band term              |            No             |       0.5        | May help — boundary term can be noisier early in training.                                                                                                                                   |
+| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + surface band term     |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: $\alpha$ only sets the outer surface blend; the inner clDice blend is fixed at `cldice_alpha` (0.5).    |
 
 `composite_loss_weighting` is stored in `config.json` as a `{name, params}`
 object under `training.loss`, or set to `null` to disable it (equal weighting of
