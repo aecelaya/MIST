@@ -121,7 +121,7 @@ line.
 | Dice + Cross-Entropy         | `dice_ce`         |           |
 | clDice                       | `cldice`          | Composite |
 | Boundary Loss                | `bl`              | Composite |
-| Generalized Surface Loss     | `gsl`             | Composite |
+| Distance-Weighted CE         | `dwce`            | Composite |
 | Hausdorff Distance One-Sided | `hdos`            | Composite |
 | Volumetric SDDL              | `volumetric_sddl` | Composite |
 | Vessel SDDL                  | `vessel_sddl`     | Composite |

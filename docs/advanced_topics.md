@@ -593,7 +593,7 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
 | Dice                                              | `dice`               |
 | Boundary                                          | `bl`                 |
 | One-sided Hausdorff                               | `hdos`               |
-| Generalized surface                               | `gsl`                |
+| Distance-weighted cross entropy                   | `dwce`               |
 | clDice                                            | `cldice`             |
 | Volumetric surface Dice dilation _(experimental)_ | `volumetric_sddl`    |
 | Vessel surface Dice dilation _(experimental)_     | `vessel_sddl`        |
@@ -628,10 +628,30 @@ The default `dice_ce` is `0.5 * (Dice + CE)`, with soft Dice (squared
 denominator) averaged over all classes, including background. Validation uses
 foreground-only Dice, whatever the training loss.
 
+### Distance-weighted cross entropy
+
+`dwce` adds a cross entropy term in which each voxel is weighted by its
+distance to the ground-truth boundary, taken from the DTM. For each sample and
+foreground class $c$, with $w_c(x) = |\phi_c(x)|^{\gamma}$:
+
+$$
+\mathcal{L}_{\text{dist}} = \frac{\sum_x w_c(x)\,\text{BCE}\big(p_c(x), y_c(x)\big)}{\sum_x w_c(x)},
+\qquad
+\mathcal{L} = \alpha\,\mathcal{L}_{\text{DiceCE}} + (1-\alpha)\,\mathcal{L}_{\text{dist}},
+$$
+
+averaged over samples and classes. The gradient with respect to a logit is
+about $w_c(x)\,(p_c(x) - y_c(x))$, so errors far from the boundary, such as
+distant false positives, keep a strong gradient even when the network is
+confidently wrong. `dwce` replaces the generalized surface loss (`gsl`), whose
+gradient vanished for confidently wrong voxels. The exponent $\gamma$ is the
+`power` argument (default 1; 2 gives the same weights as `gsl`).
+
 ### Using distance transform maps
 
-The boundary (`bl`), one-sided Hausdorff (`hdos`), and generalized surface
-(`gsl`) loss functions require precomputed distance transform maps (DTMs).
+The boundary (`bl`), one-sided Hausdorff (`hdos`), and distance-weighted cross
+entropy (`dwce`) loss functions require precomputed distance transform maps
+(DTMs).
 Enable DTM computation with the `--compute-dtms` flag when running
 `mist_run_all` or `mist_preprocess`. MIST automatically detects which losses
 need DTMs from the loss name — no additional flag is required at training time.
@@ -675,7 +695,7 @@ $$
 \alpha \mathcal{L}_{\text{region}} + (1 - \alpha)\mathcal{L}_{\text{boundary}}.
 $$
 
-The composite losses in MIST are: `bl`, `hdos`, `gsl`, `cldice`,
+The composite losses in MIST are: `bl`, `hdos`, `dwce`, `cldice`,
 `volumetric_sddl`, and `vessel_sddl`. For all other losses (e.g., `dice`,
 `dice_ce`), `composite_loss_weighting` has no effect and should be left as
 `null`.
@@ -690,7 +710,7 @@ MIST supports three schedules for $\alpha$:
 
 **When to use scheduling.** With normalized DTMs (the default), the boundary
 term is well-scaled from epoch 0, so a constant $\alpha$ is usually sufficient
-for `bl`, `hdos`, and `gsl`. Scheduling may still help for experimental losses
+for `bl`, `hdos`, and `dwce`. Scheduling may still help for experimental losses
 (`volumetric_sddl`, `vessel_sddl`) where the boundary term can be noisier early
 in training.
 
@@ -713,10 +733,10 @@ is `null` or set to `constant` with no explicit `value`.
 | ---------------------------------- | -------------------------------------------- | :-----------------------: | :--------------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bl`                               | (Dice + CE) + Boundary                       |            Yes            |       0.5        | Rarely needed — DTM-normalized boundary term is stable from epoch 0.                                                                                                                         |
 | `hdos`                             | (Dice + CE) + One-sided Hausdorff            |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
-| `gsl`                              | (Dice + CE) + Generalized surface            |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
+| `dwce`                             | (Dice + CE) + Distance-weighted CE           |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
 | `cldice`                           | (Dice + CE) + Soft skeleton (topology)       |            No             |       0.5        | **Recommended** — skeleton term is unreliable early in training; a linear or cosine schedule lets Dice + CE dominate until predictions stabilize.                                            |
 | `volumetric_sddl` _(experimental)_ | (Dice + CE) + Surface Dice Dilation          |            No             |       0.5        | May help — boundary term can be noisier early in training.                                                                                                                                   |
-| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + Surface Dice Dilation |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: the same $\alpha$ is used for both the inner clDice blend and the outer surface blend. |
+| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + Surface Dice Dilation |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: $\alpha$ only sets the outer surface blend; the inner clDice blend is fixed at `cldice_alpha` (0.5).    |
 
 `composite_loss_weighting` is stored in `config.json` as a `{name, params}`
 object under `training.loss`, or set to `null` to disable it (equal weighting of
@@ -736,7 +756,7 @@ both terms):
 
 ```json
 "loss": {
-  "name": "gsl",
+  "name": "dwce",
   "composite_loss_weighting": {
     "name": "linear",
     "params": {
@@ -780,13 +800,14 @@ the parameters afterward by editing `config.json` directly.
 
 ### Examples
 
-Run the full pipeline with the generalized surface loss and a constant alpha:
+Run the full pipeline with the distance-weighted cross entropy loss and a
+constant alpha:
 
 ```console
 mist_run_all --data /path/to/dataset.json \
              --numpy /path/to/preprocessed/npy/files \
              --results /path/to/results/folder \
-             --loss gsl \
+             --loss dwce \
              --compute-dtms \
              --composite-loss-weighting constant
 ```
@@ -883,7 +904,7 @@ your loss name to any that apply:
 
 ```python
 # mist/training/trainers/trainer_constants.py, inside class TrainerConstants
-DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "gsl", "my_loss"})
+DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "dwce", "my_loss"})
 COMPOSITE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 SPACING_AWARE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 ```
@@ -896,7 +917,7 @@ SPACING_AWARE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 
 #### Example: composite loss with DTMs
 
-The pattern below is how all built-in composite losses (`bl`, `hdos`, `gsl`) are
+The pattern below is how all built-in composite losses (`bl`, `hdos`, `dwce`) are
 implemented — a region term blended with a boundary term using a schedulable
 `alpha`:
 

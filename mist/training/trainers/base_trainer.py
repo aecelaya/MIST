@@ -829,7 +829,7 @@ class BaseTrainer(ABC):
         loss_function = DeepSupervisionLoss(loss_function)
 
         # Build the alpha scheduler for composite losses. Only applies when the
-        # selected loss blends two terms via alpha (e.g. bl, gsl, cldice).
+        # selected loss blends two terms via alpha (e.g. bl, dwce, cldice).
         clw_cfg = training["loss"]["composite_loss_weighting"]
         if loss_name in TrainerConstants.COMPOSITE_LOSSES and clw_cfg is not None:
             composite_loss_weighting = get_alpha_scheduler(
