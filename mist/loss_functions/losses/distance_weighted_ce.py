@@ -36,8 +36,9 @@ class DistanceWeightedCELoss(DiceCELoss):
 
     Attributes:
         power: Exponent on |dtm| for the voxel weights.
-        exclude_background: Whether to exclude class 0 from the Dice+CE term.
-            The distance-weighted term always excludes the background.
+        exclude_background: Whether to exclude class 0 from the Dice part of
+            the Dice+CE term. CE always includes it, and the
+            distance-weighted term always excludes it.
     """
 
     def __init__(
@@ -49,8 +50,9 @@ class DistanceWeightedCELoss(DiceCELoss):
         """Initialize the DWCE loss.
 
         Args:
-            exclude_background: If True, class 0 is excluded from Dice/CE.
-                The distance-weighted term always excludes the background.
+            exclude_background: If True, class 0 is excluded from the Dice
+                part of the Dice+CE term. CE always includes it, and the
+                distance-weighted term always excludes it.
             power: Exponent applied to |dtm| for the voxel weights. Must be
                 positive. 1.0 (default) did better than 2.0 in our tests.
             kwargs: Additional keyword arguments for future extensions.

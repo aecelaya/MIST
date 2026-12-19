@@ -18,17 +18,18 @@ class HDOneSidedLoss(DiceCELoss):
 
     Attributes:
         exclude_background: Whether to exclude the background class (channel 0)
-            from the Dice+CrossEntropy term.
-            Note: Background is ALWAYS excluded from the Hausdorff term.
+            from the Dice part of the Dice+CE term. CE always includes it,
+            and the Hausdorff term always excludes it.
     """
 
     def __init__(self, exclude_background: bool = False, **kwargs: Any):
         """Initialize HDOS loss.
 
         Args:
-            exclude_background: If True, class 0 is excluded from Dice/CE.
-                If False (Default), Dice/CE includes background.
-                (Hausdorff term always excludes background).
+            exclude_background: If True, class 0 is excluded from the Dice
+                part of the Dice+CE term. If False (default), Dice includes
+                it. CE always includes it, and the Hausdorff term always
+                excludes it.
             kwargs: Additional keyword arguments for future extensions.
         """
         super().__init__(exclude_background=exclude_background, **kwargs)

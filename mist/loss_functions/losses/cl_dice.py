@@ -34,8 +34,9 @@ class CLDice(DiceCELoss):
         Args:
             iterations: Number of iterations for soft skeletonization.
             smooth: Small constant for numerical stability.
-            exclude_background: If True, excludes background from Dice/CE.
-                (Note: Background is ALWAYS excluded from clDice component).
+            exclude_background: If True, excludes the background from the
+                Dice part of the Dice+CE term. CE always includes it, and
+                the clDice term always excludes it.
             kwargs: Additional keyword arguments for future extensions.
         """
         # Initialize parent DiceCELoss.

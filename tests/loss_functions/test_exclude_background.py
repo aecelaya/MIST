@@ -1,0 +1,89 @@
+"""exclude_background changes only the Dice term, for every registered loss.
+
+CE always includes the background, and the boundary, distance, surface and
+clDice terms always leave it out, so turning the flag on must change each loss
+by exactly the change in its Dice term, scaled by that term's weight.
+"""
+
+import pytest
+import torch
+
+# MIST imports.
+from mist.loss_functions.loss_registry import check_loss_params, get_loss
+from mist.loss_functions.losses.dice import DiceLoss
+
+# Losses that need the voxel spacing, which MIST sets from the config.
+SPACING_KWARGS = {"sddl_spacing_xyz": (1.0, 1.0, 1.0)}
+ALL_LOSSES = ["dice", "dice_ce", "bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
+COMPOSITE_LOSSES = ["bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
+
+
+@pytest.fixture(name="inputs")
+def fixture_inputs():
+    """Labels, logits and a distance map for a batch of two, three classes."""
+    gen = torch.Generator().manual_seed(0)
+    y = torch.randint(0, 3, (2, 1, 12, 12, 12), generator=gen)
+    x = 2 * torch.randn(2, 3, 12, 12, 12, generator=gen)
+    dtm = torch.randn(2, 3, 12, 12, 12, generator=gen)
+    return y, x, dtm
+
+
+def _build(name, exclude_background):
+    kwargs = SPACING_KWARGS if "sddl" in name else {}
+    return get_loss(name)(exclude_background=exclude_background, **kwargs)
+
+
+def _dice_change(y, x):
+    """Change in soft Dice when the background is left out."""
+    return float(DiceLoss(exclude_background=True)(y, x) - DiceLoss()(y, x))
+
+
+@pytest.mark.parametrize("name", ALL_LOSSES)
+def test_config_accepts_exclude_background(name):
+    """training.loss.params may set exclude_background for every loss."""
+    check_loss_params(name, get_loss(name), {"exclude_background": True})
+
+
+@pytest.mark.parametrize("name", ["dice", "dice_ce"])
+def test_region_losses_change_only_dice(name, inputs):
+    """Dice changes by the Dice change; Dice+CE by half of it (CE unchanged)."""
+    y, x, _ = inputs
+    change = float(_build(name, True)(y, x) - _build(name, False)(y, x))
+    expected = _dice_change(y, x) * (1.0 if name == "dice" else 0.5)
+    assert change == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("name", COMPOSITE_LOSSES)
+@pytest.mark.parametrize("alpha", [1.0, 0.5, 0.0])
+def test_composite_losses_change_only_dice(name, alpha, inputs):
+    """The extra term is unchanged; only the region term's Dice moves."""
+    y, x, dtm = inputs
+    loss_bg, loss_no_bg = _build(name, False), _build(name, True)
+    change = float(loss_no_bg(y, x, dtm=dtm, alpha=alpha) - loss_bg(y, x, dtm=dtm, alpha=alpha))
+    # vessel_sddl's region term is itself cldice_alpha * Dice+CE + (1 - cldice_alpha) * clDice.
+    region_weight = alpha * (loss_bg.cldice_alpha if name == "vessel_sddl" else 1.0)
+    expected = region_weight * 0.5 * _dice_change(y, x)
+    assert change == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("name", ["dice_ce"] + COMPOSITE_LOSSES)
+def test_ce_gradient_unchanged(name, inputs):
+    """With the flag on, the gradient differs from the default only by the Dice gradient."""
+    y, x, dtm = inputs
+
+    def grad(loss, dice_weight):
+        z = x.clone().requires_grad_(True)
+        total = loss(y, z, dtm=dtm, alpha=0.5) - dice_weight * DiceLoss(
+            exclude_background=loss.exclude_background
+        )(y, z)
+        (g,) = torch.autograd.grad(total, z)
+        return g
+
+    region_weight = 0.5 * (_build(name, False).cldice_alpha if name == "vessel_sddl" else 1.0)
+    dice_weight = 0.5 * (1.0 if name == "dice_ce" else region_weight)
+    torch.testing.assert_close(
+        grad(_build(name, True), dice_weight),
+        grad(_build(name, False), dice_weight),
+        atol=1e-6,
+        rtol=1e-4,
+    )

@@ -658,7 +658,7 @@ It is empty by default, and configs without it train as before:
 
 | Loss              | Parameters                                                                                         |
 | ----------------- | -------------------------------------------------------------------------------------------------- |
-| All losses        | `exclude_background` (default `false`): leave class 0 out of the Dice + CE term                    |
+| All losses        | `exclude_background` (default `false`): leave class 0 out of the Dice term only (see below)         |
 | `dwce`            | `power` (default 1): exponent on the distance weights                                              |
 | `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                  |
 | `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `far_weight` (default 1.0), `eps` |
@@ -669,6 +669,15 @@ the loss doesn't accept, suggesting the closest match. MIST sets the SDDL
 losses' voxel spacing itself, so `params` can't set `sddl_spacing_xyz`.
 Choosing a different loss with `--loss` clears `params`, which belonged to the
 previous loss.
+
+`exclude_background` changes only the Dice term. CE always includes the
+background, and the boundary, distance, surface and clDice terms always leave
+it out, so the flag means the same thing for every loss. In a two-class task,
+leaving the background out makes the Dice term the foreground Dice alone rather
+than the mean of foreground and background, which gives Dice more weight
+relative to CE. Don't combine it with `dice` alone: without the background
+class and without CE, nothing pushes down false positives in patches that
+contain no foreground.
 
 ### Distance-weighted cross entropy
 
