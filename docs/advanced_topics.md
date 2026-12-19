@@ -640,7 +640,9 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     is not required.
 
 The default `dice_ce` is `0.5 * (Dice + CE)`, with soft Dice (squared
-denominator) averaged over all classes, including background. Validation uses
+denominator) averaged over all classes, including background. To leave the
+background out of the Dice term, set `exclude_background` (see
+[Loss parameters](#loss-parameters)); CE always keeps it. Validation uses
 foreground-only Dice, whatever the training loss.
 
 ### Loss parameters
