@@ -7,6 +7,7 @@ by exactly the change in its Dice term, scaled by that term's weight.
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 # MIST imports.
 from mist.loss_functions.loss_registry import check_loss_params, get_loss
@@ -87,3 +88,27 @@ def test_ce_gradient_unchanged(name, inputs):
         atol=1e-6,
         rtol=1e-4,
     )
+
+
+@pytest.mark.parametrize("name", ["dice_ce"] + COMPOSITE_LOSSES)
+def test_ce_keeps_background_when_excluded(name, inputs):
+    """With the flag on, CE is still scored over all classes, background included.
+
+    At alpha = 1 the composite losses reduce to their region term, which must
+    equal 0.5 * (foreground Dice + CE over all C classes). The same sum with
+    background voxels ignored in CE must not match, so the check can tell the
+    two apart.
+    """
+    y, x, dtm = inputs
+    loss = _build(name, True)
+    value = loss(y, x, dtm=dtm, alpha=1.0) if name != "dice_ce" else loss(y, x)
+    if name == "vessel_sddl":
+        # Region term is cldice_alpha * Dice+CE + (1 - cldice_alpha) * clDice;
+        # take Dice+CE alone through the parent CLDice at its own alpha = 1.
+        value = super(type(loss), loss).forward(y, x, alpha=1.0)
+
+    dice_fg = DiceLoss(exclude_background=True)(y, x)
+    ce_all = F.cross_entropy(x, y[:, 0])
+    ce_no_bg = F.cross_entropy(x, y[:, 0], ignore_index=0)
+    assert float(value) == pytest.approx(float(0.5 * (dice_fg + ce_all)), abs=1e-5)
+    assert float(value) != pytest.approx(float(0.5 * (dice_fg + ce_no_bg)), abs=1e-3)
