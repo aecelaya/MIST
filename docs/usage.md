@@ -246,6 +246,24 @@ config says. This command has the following arguments:
 - `--composite-loss-weighting`: Weighting schedule for composite losses:
   `constant`, `linear`, or `cosine`. _(default: none)_
 
+On current `main` (after 3.1.0), new `mist_analyze` configs exclude
+background from the Dice component of Dice+CE. Control this in
+`config.json` with `training.loss.params`:
+
+```json
+"loss": {
+  "name": "dice_ce",
+  "params": { "exclude_background": true },
+  "composite_loss_weighting": null
+}
+```
+
+Set `exclude_background` to `false` to include background in Dice. CE
+includes background either way. Existing configs that omit the field
+keep background inclusion; preserve the saved setting when resuming a run.
+Changing only this loss setting for a new training run does not require
+new analysis or preprocessing. See [Loss parameters](advanced_topics.md#loss-parameters).
+
 **Training loop:**
 
 - `--epochs`: Number of epochs per fold. _(default: `1000`)_

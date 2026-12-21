@@ -66,3 +66,19 @@ fix does not require retraining or different training preprocessing. Preserve
 old outputs when comparing the change. It corrects spatial placement, while
 accuracy metrics can move in either direction. See
 [Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
+
+## Changes on main after 3.1.0
+
+The foreground-only training Dice default is an unreleased change on `main`;
+it is not part of the published 3.1.0 package or Docker image.
+
+New Dice+CE configs set `training.loss.params.exclude_background: true`.
+Set it to `false` to include background in Dice. CE always includes background,
+and validation remains foreground-only Dice. Existing configs without the
+field retain background inclusion, so upgrading does not change their training
+loss. Preserve the saved value when resuming an experiment.
+
+To test the new setting in a fresh training run, reuse the existing preprocessing
+and splits and set the field explicitly; no new `mist_analyze` or
+`mist_preprocess` run is needed. See [Loss parameters](advanced_topics.md#loss-parameters)
+and the [unreleased changelog](changelog.md#unreleased).
