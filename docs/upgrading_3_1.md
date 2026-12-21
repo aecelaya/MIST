@@ -7,13 +7,13 @@ original image grid. NumPy storage and existing checkpoints remain supported.
 ## Installation
 
 ```console
-pip install -U "mist-medical[zarr]==3.1.0"
+pip install -U "mist-medical[zarr]==3.1.1"
 ```
 
 We recommend Zarr: in our tests it trains as fast as NumPy and takes about 8x
 less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). It needs Python 3.11+;
 the base package still supports Python 3.10. S3 and Google Cloud Storage stores
-also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.0` Docker image includes
+also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.1` Docker image includes
 Zarr.
 
 ## Existing preprocessing and splits
@@ -67,12 +67,10 @@ old outputs when comparing the change. It corrects spatial placement, while
 accuracy metrics can move in either direction. See
 [Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
 
-## Changes on main after 3.1.0
+## Changes in 3.1.1
 
-The foreground-only training Dice default is an unreleased change on `main`;
-it is not part of the published 3.1.0 package or Docker image.
-
-New Dice+CE configs set `training.loss.params.exclude_background: true`.
+Starting with MIST 3.1.1, new Dice+CE configs set
+`training.loss.params.exclude_background: true`.
 Set it to `false` to include background in Dice. CE always includes background,
 and validation remains foreground-only Dice. Existing configs without the
 field retain background inclusion, so upgrading does not change their training
@@ -81,4 +79,4 @@ loss. Preserve the saved value when resuming an experiment.
 To test the new setting in a fresh training run, reuse the existing preprocessing
 and splits and set the field explicitly; no new `mist_analyze` or
 `mist_preprocess` run is needed. See [Loss parameters](advanced_topics.md#loss-parameters)
-and the [unreleased changelog](changelog.md#unreleased).
+and the [3.1.1 changelog](changelog.md).

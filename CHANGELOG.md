@@ -5,6 +5,8 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## Unreleased
 
+## 3.1.1 — 2026-12-21
+
 Loss function and DTM changes. These change loss values, so training runs
 before and after them don't compare directly.
 
@@ -30,7 +32,8 @@ before and after them don't compare directly.
 
 ### Changed
 
-- **Foreground-only Dice in new Dice+CE configs.** `mist_analyze` now writes
+- **Foreground-only Dice in new Dice+CE configs.** Starting in 3.1.1,
+  `mist_analyze` writes
   `training.loss.params.exclude_background: true`. Set it to `false` to include
   background in the Dice term. Cross entropy still includes background. Existing
   configs that omit the parameter retain background inclusion, including on
