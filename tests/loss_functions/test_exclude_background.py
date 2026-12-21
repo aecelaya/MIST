@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 # MIST imports.
+from mist.analyze_data.analyzer_utils import build_base_config
 from mist.loss_functions.loss_registry import check_loss_params, get_loss
 from mist.loss_functions.losses.dice import DiceLoss
 
@@ -43,6 +44,28 @@ def _dice_change(y, x):
 def test_config_accepts_exclude_background(name):
     """training.loss.params may set exclude_background for every loss."""
     check_loss_params(name, get_loss(name), {"exclude_background": True})
+
+
+def test_new_analyzed_config_uses_foreground_dice_ce(inputs):
+    """The generated training loss computes foreground Dice plus all-class CE."""
+    y, x, _ = inputs
+    config = build_base_config()["training"]["loss"]
+    loss = get_loss(config["name"])(**config["params"])
+    expected = 0.5 * (DiceLoss(exclude_background=True)(y, x) + F.cross_entropy(x, y[:, 0]))
+    torch.testing.assert_close(loss(y, x), expected)
+
+
+@pytest.mark.parametrize("config", [
+    {"name": "dice_ce"},
+    {"name": "dice_ce", "params": {}},
+    {"name": "dice_ce", "params": {"exclude_background": False}},
+])
+def test_legacy_or_explicit_config_keeps_background_dice(config, inputs):
+    """Old configs and an explicit false still compute Dice over every class."""
+    y, x, _ = inputs
+    loss = get_loss(config["name"])(**config.get("params", {}))
+    expected = 0.5 * (DiceLoss()(y, x) + F.cross_entropy(x, y[:, 0]))
+    torch.testing.assert_close(loss(y, x), expected)
 
 
 @pytest.mark.parametrize("name", ["dice", "dice_ce"])

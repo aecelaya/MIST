@@ -30,6 +30,11 @@ before and after them don't compare directly.
 
 ### Changed
 
+- **Foreground-only Dice in new Dice+CE configs.** `mist_analyze` now writes
+  `training.loss.params.exclude_background: true`. Set it to `false` to include
+  background in the Dice term. Cross entropy still includes background. Existing
+  configs that omit the parameter retain background inclusion, including on
+  resumed runs. Other loss constructor defaults are unchanged.
 - **New surface term for `volumetric_sddl` and `vessel_sddl`.** It now takes
   Dice inside a tolerance band of `tau_mm` around the ground-truth surface and
   mean cross entropy beyond it, instead of the Dice of dilated soft boundaries
