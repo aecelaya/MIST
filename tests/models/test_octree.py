@@ -8,7 +8,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from mist.loss_functions.deep_supervision_wrapper import DeepSupervisionLoss
 from mist.loss_functions.loss_registry import get_loss
-from mist.models.model_loader import load_pretrained_encoder
+from mist.models.model_loader import load_model_from_config, load_pretrained_encoder
 from mist.models.model_registry import get_model_from_registry
 from mist.models.octree.mist_octree import OctreeMesh
 from mist.training import patch_planning
@@ -24,7 +24,7 @@ def build(name="octree-adaptive", **kwargs):
         dim=48,
         heads=4,
         depth=1,
-        **{"train_frac_range": None, **kwargs},
+        **{"train_frac_range": None, "tokenizer_width": 4, **kwargs},
     )
 
 
@@ -158,6 +158,7 @@ def test_default_full_size_mesh_has_eight_voxel_finest_cells(name):
         model = get_model_from_registry(name, in_channels=1, out_channels=3, patch_size=[128] * 3)
     assert model.sizes == [32, 16, 8]
     assert model.grids == [(4, 4, 4), (8, 8, 8), (16, 16, 16)]
+    assert model.tokenizer_kind == "cnn"
     if name == "octree-uniform-fine":
         assert model.uniform_level == 2
 
@@ -185,13 +186,139 @@ def test_automatic_planning_produces_a_valid_default_mesh(name):
 
 
 def test_explicit_legacy_cell_sizes_remain_loadable():
-    model = build(coarse=16, refine_frac=1.0, merge_tol=None).eval()
-    model.load_state_dict(build(coarse=16).state_dict())
+    model = build(coarse=16, tokenizer="linear", refine_frac=1.0, merge_tol=None).eval()
+    model.load_state_dict(build(coarse=16, tokenizer="linear").state_dict())
+    calls = []
+    original = model._tokens
+
+    def capture(x, mesh, previous):
+        calls.append(1)
+        return original(x, mesh, previous)
+
+    model._tokens = capture
     with torch.no_grad():
         output = model(torch.randn(1, 1, 32, 32, 32))
+    assert len(calls) == 3
     assert model.sizes == [16, 8, 4]
     assert model.last_stats["tokens_per_pass"] == [8, 64, 512]
     assert output.shape == (1, 3, 32, 32, 32)
+
+
+def test_cnn_features_are_cached_once_and_do_not_persist_between_windows():
+    model = build(refine_frac=1.0, merge_tol=None).eval()
+    calls = []
+    handle = model.tokenizer.register_forward_hook(lambda *_: calls.append(1))
+    first, second = torch.randn(1, 1, 32, 32, 32), torch.randn(1, 1, 32, 32, 32)
+    with torch.no_grad():
+        expected = model(first)
+        assert model.last_stats["passes"] == 3 and len(calls) == 1
+        model(second)
+        actual = model(first)
+    handle.remove()
+    assert len(calls) == 3
+    assert torch.equal(actual, expected)
+
+
+def test_uniform_and_adaptive_use_identical_fine_cnn_features():
+    adaptive, uniform = build().eval(), build("octree-uniform-fine").eval()
+    uniform.tokenizer.load_state_dict(adaptive.tokenizer.state_dict(), strict=True)
+    x = torch.randn(2, 1, 32, 32, 32)
+    with torch.no_grad():
+        adaptive_features = adaptive._image_features(x)
+        uniform_features = uniform._image_features(x)
+    assert torch.equal(adaptive_features[2], uniform_features[2])
+    assert uniform_features[:2] == [None, None]
+    assert all(not p.requires_grad for p in uniform.tokenizer.stages[-1].parameters())
+    assert all(not p.requires_grad for p in uniform.tokenizer.projections[0].parameters())
+
+
+def test_coarse_only_loss_trains_shared_fine_cnn_stages():
+    model = build(refine_frac=0.0, merge_tol=None).train()
+    image = torch.randn(1, 1, 32, 32, 32)
+    label = torch.zeros(1, 1, 32, 32, 32, dtype=torch.long)
+    label[:, :, 8:24, 8:24, 8:24] = 1
+    label[:, :, 12:20, 12:20, 12:20] = 2
+    output = model(image)
+    loss = DeepSupervisionLoss(get_loss("dice_ce")())(
+        label, output["prediction"], output["deep_supervision"]
+    )
+    loss.backward()
+    assert model.last_stats["tokens_per_pass"] == [1]
+    assert model.tokenizer.stages[2].body[0].weight.grad.abs().sum() > 0
+    assert model.tokenizer.projections[0].projection.weight.grad.abs().sum() > 0
+    assert model.tokenizer.projections[2].projection.weight.grad.abs().sum() == 0
+
+
+@pytest.mark.parametrize("n_classes", [2, 5, 8])
+def test_cnn_tokenizer_supports_generic_multiclass_training(n_classes):
+    model = get_model_from_registry(
+        "octree-adaptive",
+        in_channels=2,
+        out_channels=n_classes,
+        patch_size=[32] * 3,
+        dim=48,
+        depth=1,
+        heads=4,
+        tokenizer_width=4,
+        refine_frac=1,
+        merge_tol=None,
+        train_frac_range=None,
+    ).train()
+    image = torch.randn(1, 2, 32, 32, 32)
+    label = torch.randint(n_classes, (1, 1, 32, 32, 32))
+    output = model(image)
+    assert output["prediction"].shape == (1, n_classes, 32, 32, 32)
+    assert all(extra.shape[1] == n_classes for extra in output["deep_supervision"])
+    loss = DeepSupervisionLoss(get_loss("dice_ce")())(
+        label, output["prediction"], output["deep_supervision"]
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert model.tokenizer.stem.body[0].weight.grad.abs().sum() > 0
+    assert model.tokenizer.projections[2].projection.weight.grad.abs().sum() > 0
+    assert model.cell_head.weight.grad.abs().sum() > 0
+
+
+def test_parent_feature_scale_is_controlled_after_projection_grows():
+    model = build()
+    with torch.no_grad():
+        model.parent_proj.weight.mul_(100)
+    parent = (torch.randn(2, 10, 48) * 1000).requires_grad_()
+    inherited = model._parent_features(parent, 2)
+    assert inherited.square().mean(-1).sqrt().max() <= model.parent_gate[2].tanh() + 1e-6
+    (inherited * torch.randn_like(inherited)).sum().backward()
+    assert torch.isfinite(parent.grad).all() and parent.grad.abs().sum() > 0
+    assert model.parent_proj.weight.grad.abs().sum() > 0
+    assert model.parent_gate.grad[2].abs() > 0
+
+
+@pytest.mark.parametrize("ddp_prefix", [False, True])
+def test_native_loader_recognizes_original_linear_checkpoints(tmp_path, ddp_prefix):
+    model = build(coarse=16, tokenizer="linear").eval()
+    state = model.state_dict()
+    if ddp_prefix:
+        state = {"module." + key: value for key, value in state.items()}
+    path = tmp_path / "old.pt"
+    torch.save(state, path)
+    config = {
+        "model": {
+            "architecture": "octree-adaptive",
+            "params": {
+                "in_channels": 1,
+                "out_channels": 3,
+                "coarse": 16,
+                "dim": 48,
+                "depth": 1,
+                "heads": 4,
+                "train_frac_range": None,
+            },
+        },
+        "spatial_config": {"patch_size": [32] * 3, "target_spacing": [1] * 3},
+    }
+    loaded = load_model_from_config(str(path), config).eval()
+    assert loaded.tokenizer_kind == "linear" and loaded.sizes == [16, 8, 4]
+    for key, value in model.state_dict().items():
+        assert torch.equal(loaded.state_dict()[key], value)
 
 
 def _ddp_worker(rank, rendezvous):

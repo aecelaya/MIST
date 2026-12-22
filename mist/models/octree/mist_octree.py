@@ -7,6 +7,10 @@ finest cell holds the level of the leaf that covers it. Splitting, merging
 and 2:1 balance are then pooling and upsampling operations on that map.
 The default hierarchy uses cell edges of 32, 16, and 8 voxels. A uniform
 finest-level mesh therefore has 4,096 tokens in a 128-cubed window.
+Both modes use the same small residual CNN feature pyramid and normalized
+scale-specific projections. The CNN runs once per window; successive mesh
+passes gather their leaf features from its cached maps. The original raw-patch
+projections remain available with tokenizer="linear" for older checkpoints.
 
 Adaptive mode is the AMR loop, one transformer pass per iteration:
 
@@ -29,6 +33,7 @@ Uniform mode is one pass with every cell at `uniform_level`, the baseline.
 
 from __future__ import annotations
 
+import math
 import random
 import time
 from collections import OrderedDict
@@ -40,10 +45,12 @@ from torch import nn
 
 from mist.models.base_model import MISTModel
 from mist.models.octree.layers import Decoder, Rotary3D, TransformerBlock, cell_centers
+from mist.models.octree.tokenizer import CNNTokenizer
 
 MODES = ("uniform", "adaptive")
 MARKING = ("topk", "dorfler")
 INDICATORS = ("cells", "decoder")
+TOKENIZERS = ("cnn", "linear")
 
 
 def upsample(t: torch.Tensor, factor: int) -> torch.Tensor:
@@ -160,6 +167,13 @@ class OctreeTokenViT(MISTModel):
         indicator: "cells" (a linear head on the finest-cell feature grid
             scores intermediate passes; the decoder runs once) or "decoder"
             (decode to voxels after every pass and score that).
+        tokenizer: "cnn" (shared residual pyramid, cached across passes) or
+            "linear" (original independent raw-patch projections).
+        tokenizer_width: Width of the CNN stem; subsequent stages grow to
+            at most eight times this width. Default 16.
+        parent_gate_init: Initial bounded parent residual contribution for
+            the CNN tokenizer, in [0, 1). Default 0.1. Legacy linear mode
+            retains its original, unnormalized parent projection.
 
     Set `profile = True` to record per-stage milliseconds in last_stats["ms"]
     (synchronizes the GPU between stages, so only for measurement).
@@ -185,6 +199,9 @@ class OctreeTokenViT(MISTModel):
         merge_tol: float | None = 0.01,
         share_refine_weights: bool = False,
         indicator: str = "cells",
+        tokenizer: str = "cnn",
+        tokenizer_width: int = 16,
+        parent_gate_init: float = 0.1,
     ):
         super().__init__()
         if levels < 1 or not isinstance(coarse, int) or coarse < 2:
@@ -210,6 +227,10 @@ class OctreeTokenViT(MISTModel):
             raise ValueError("merge_tol must be nonnegative (entropy in nats) or None.")
         if indicator not in INDICATORS:
             raise ValueError(f"Unknown indicator '{indicator}'. Choose from {INDICATORS}.")
+        if tokenizer not in TOKENIZERS:
+            raise ValueError(f"Unknown tokenizer '{tokenizer}'. Choose from {TOKENIZERS}.")
+        if not 0 <= parent_gate_init < 1:
+            raise ValueError("parent_gate_init must be in [0, 1).")
         if mode not in MODES:
             raise ValueError(f"Unknown mode '{mode}'. Choose from {MODES}.")
         finest = coarse // 2 ** (levels - 1)
@@ -234,9 +255,17 @@ class OctreeTokenViT(MISTModel):
         self.band_eps = band_eps
         self.merge_tol = merge_tol
         self.indicator = indicator
+        self.tokenizer_kind = tokenizer
         self.profile = False
 
-        self.embeds = nn.ModuleList([nn.Conv3d(in_channels, dim, s, s) for s in self.sizes])
+        self.tokenizer = (
+            CNNTokenizer(in_channels, dim, self.sizes, tokenizer_width)
+            if tokenizer == "cnn"
+            else None
+        )
+        self.embeds = nn.ModuleList(
+            [nn.Conv3d(in_channels, dim, s, s) for s in self.sizes] if tokenizer == "linear" else []
+        )
         self.level_embed = nn.Embedding(levels, dim)
         self.rope = Rotary3D(dim // heads)
         self.blocks = nn.ModuleList([TransformerBlock(dim, heads) for _ in range(depth)])
@@ -246,9 +275,24 @@ class OctreeTokenViT(MISTModel):
             self.norm_refine = nn.LayerNorm(dim)
         else:
             self.blocks_refine = None
-        # Carries the previous pass's features into the next. Zero init.
+        # CNN features and parent contributions have controlled magnitudes.
+        # The legacy path retains its original parameter names and zero init.
         self.parent_proj = nn.Linear(dim, dim)
-        nn.init.zeros_(self.parent_proj.weight)
+        self.input_norm = (
+            nn.LayerNorm(dim, elementwise_affine=False) if tokenizer == "cnn" else None
+        )
+        self.parent_norm = (
+            nn.LayerNorm(dim, elementwise_affine=False) if tokenizer == "cnn" else None
+        )
+        self.parent_output_norm = (
+            nn.LayerNorm(dim, elementwise_affine=False) if tokenizer == "cnn" else None
+        )
+        if tokenizer == "cnn":
+            nn.init.eye_(self.parent_proj.weight)
+            self.parent_gate = nn.Parameter(torch.full((levels,), math.atanh(parent_gate_init)))
+        else:
+            nn.init.zeros_(self.parent_proj.weight)
+            self.register_parameter("parent_gate", None)
         nn.init.zeros_(self.parent_proj.bias)
         self.decoder = Decoder(dim, in_channels, n_classes, finest)
         # Per-cell class logits from the finest-cell feature grid, for the
@@ -272,13 +316,18 @@ class OctreeTokenViT(MISTModel):
             for level, embed in enumerate(self.embeds):
                 if level != self.uniform_level:
                     embed.requires_grad_(False)
+            if self.tokenizer is not None:
+                self.tokenizer.freeze_except(self.uniform_level)
             self.parent_proj.requires_grad_(False)
+            if self.parent_gate is not None:
+                self.parent_gate.requires_grad_(False)
 
     supports_compile = False  # Mesh extraction and marking have dynamic shapes.
 
     def get_encoder_state_dict(self) -> OrderedDict:
-        """Encoder keys use the same names as the standalone entropy model."""
+        """Image/token encoders and parent conditioning, excluding class heads."""
         prefixes = (
+            "tokenizer.",
             "embeds.",
             "level_embed.",
             "blocks.",
@@ -286,6 +335,7 @@ class OctreeTokenViT(MISTModel):
             "blocks_refine.",
             "norm_refine.",
             "parent_proj.",
+            "parent_gate",
         )
         return OrderedDict((k, v) for k, v in self.state_dict().items() if k.startswith(prefixes))
 
@@ -309,13 +359,15 @@ class OctreeTokenViT(MISTModel):
         Full refinement provides an upper bound on token counts; the planner's
         usual activation estimate still needs verification on the real GPU.
         """
+        image_features = self._image_features(x)
         prev = None
         levels = [self.uniform_level] if self.mode == "uniform" else range(self.n_levels)
         for pass_index, level in enumerate(levels):
-            fmap = self.embeds[level](x)
-            tokens = fmap.flatten(2).transpose(1, 2) + self.level_embed.weight[level]
+            fmap = image_features[level] if image_features is not None else self.embeds[level](x)
+            assert fmap is not None
+            tokens = self._add_level(fmap.flatten(2).transpose(1, 2), level)
             if prev is not None:
-                tokens = tokens + self.parent_proj(prev.flatten(2).transpose(1, 2))
+                tokens = tokens + self._parent_features(prev.flatten(2).transpose(1, 2), level)
             pos = getattr(self, f"centers_{level}")[None].expand(x.shape[0], -1, -1)
             h = self._encode(tokens, pos, None, refine=pass_index > 0)
             fmap = h.transpose(1, 2).reshape(x.shape[0], -1, *self.grids[level])
@@ -343,8 +395,24 @@ class OctreeTokenViT(MISTModel):
     def _block(self, level: int) -> int:
         return 2 ** (self.n_levels - 1 - level)
 
+    def _image_features(self, x: torch.Tensor) -> list[torch.Tensor | None] | None:
+        if self.tokenizer is None:
+            return None
+        levels = [self.uniform_level] if self.mode == "uniform" else None
+        return self.tokenizer(x, levels)
+
+    def _add_level(self, features: torch.Tensor, level: int) -> torch.Tensor:
+        features = features + self.level_embed.weight[level]
+        return features if self.input_norm is None else self.input_norm(features)
+
+    def _parent_features(self, parent: torch.Tensor, level: int) -> torch.Tensor:
+        if self.parent_norm is None:
+            return self.parent_proj(parent)
+        inherited = self.parent_output_norm(self.parent_proj(self.parent_norm(parent)))
+        return self.parent_gate[level].tanh() * inherited
+
     def _embed(self, x: torch.Tensor, level: int, leaf: torch.Tensor) -> torch.Tensor:
-        """Embed only the leaf cells of a level: (M, D) in (sample, cell) order.
+        """Legacy raw-patch embedding: (M, D) in (sample, cell) order.
 
         The same linear map as the level's strided convolution, applied to the
         selected cells' voxels instead of to every cell.
@@ -357,9 +425,17 @@ class OctreeTokenViT(MISTModel):
         patches = patches.reshape(b, gx * gy * gz, c * size**3)[leaf]
         return F.linear(patches, conv.weight.reshape(conv.out_channels, -1), conv.bias)
 
-    def _tokens(self, x: torch.Tensor, mesh: OctreeMesh, prev: torch.Tensor | None):
+    def _tokens(
+        self,
+        x: torch.Tensor,
+        mesh: OctreeMesh,
+        prev: torch.Tensor | None,
+        image_features: Sequence[torch.Tensor | None] | None = None,
+    ):
         """Leaf tokens, voxel positions and a padding mask, ordered by level per sample."""
         b = x.shape[0]
+        if image_features is None and self.tokenizer is not None:
+            image_features = self._image_features(x)
         per_sample: list[list[torch.Tensor]] = [[] for _ in range(b)]
         per_sample_pos: list[list[torch.Tensor]] = [[] for _ in range(b)]
         layout = []  # per level: (leaf mask (B, n_l), counts (B,)) or None
@@ -370,10 +446,16 @@ class OctreeTokenViT(MISTModel):
                 layout.append(None)
                 continue
             layout.append((leaf, counts))
-            feat = self._embed(x, level, leaf) + self.level_embed.weight[level]
+            if image_features is None:
+                feat = self._embed(x, level, leaf)
+            else:
+                fmap = image_features[level]
+                assert fmap is not None
+                feat = fmap.flatten(2).transpose(1, 2)[leaf]
+            feat = self._add_level(feat, level)
             if prev is not None:
                 parent = _pool(prev, self._block(level), "avg").flatten(2).transpose(1, 2)[leaf]
-                feat = feat + self.parent_proj(parent)
+                feat = feat + self._parent_features(parent, level)
             centers = getattr(self, f"centers_{level}")
             for i, part in enumerate(feat.split(counts.tolist())):
                 per_sample[i].append(part)
@@ -489,6 +571,8 @@ class OctreeTokenViT(MISTModel):
             raise ValueError(f"Expected (B, C, {self.patch_size}), got {tuple(x.shape)}.")
         b = x.shape[0]
         self._ms, self._t = {}, time.perf_counter()
+        image_features = self._image_features(x)
+        self._tick("tokenizer", x.device)
         start = self.uniform_level if self.mode == "uniform" else 0
         mesh = OctreeMesh(
             torch.full((b, *self.grids[-1]), start, dtype=torch.long, device=x.device),
@@ -504,7 +588,13 @@ class OctreeTokenViT(MISTModel):
         padded_tokens = 0
         attention_pairs = 0
         for p in range(max_passes):
-            tokens, pos, mask, layout, lengths = self._tokens(x, mesh, prev)
+            # Preserve the legacy three-argument hook interface for raw-patch
+            # checkpoints; CNN forwards always pass their cached maps.
+            tokens, pos, mask, layout, lengths = (
+                self._tokens(x, mesh, prev)
+                if image_features is None
+                else self._tokens(x, mesh, prev, image_features)
+            )
             self._tick("embed", x.device)
             h = self._encode(tokens, pos, mask, refine=p > 0)
             self._tick("transformer", x.device)

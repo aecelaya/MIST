@@ -14,11 +14,11 @@ def _build(mode: str, **kwargs) -> OctreeTokenViT:
 
 @register_model("octree-adaptive")
 def create_octree_adaptive(**kwargs) -> OctreeTokenViT:
-    """Uncertainty refinement over 32, 16, and 8 voxel cells by default."""
+    """Shared CNN tokens with uncertainty refinement over 32, 16, and 8 voxel cells."""
     return _build("adaptive", **kwargs)
 
 
 @register_model("octree-uniform-fine")
 def create_octree_uniform_fine(**kwargs) -> OctreeTokenViT:
-    """One-pass uniform mesh, with 8 voxel cells at the default finest level."""
+    """The same CNN tokenizer on a one-pass uniform mesh of 8 voxel cells by default."""
     return _build("uniform", **kwargs)
