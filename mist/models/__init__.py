@@ -17,6 +17,10 @@ from mist.models.nnunet.nnunet_registry import (  # noqa: F401
     create_nnunet_pocket,
     create_nnunet_res,
 )
+from mist.models.octree.octree_registry import (  # noqa: F401
+    create_octree_adaptive,
+    create_octree_uniform_fine,
+)
 from mist.models.primus.primus_registry import (  # noqa: F401
     create_primus_large,
     create_primus_medium,

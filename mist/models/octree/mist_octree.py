@@ -1,0 +1,600 @@
+"""Multi-level octree tokens: cells split and merge over repeated passes.
+
+The window is covered by a forest of octrees. Level 0 cells have edge
+`coarse`; each level halves the edge, down to level `levels - 1`. The leaves
+are the tokens. The mesh is stored as a level map on the finest grid: each
+finest cell holds the level of the leaf that covers it. Splitting, merging
+and 2:1 balance are then pooling and upsampling operations on that map.
+
+Adaptive mode is the AMR loop, one transformer pass per iteration:
+
+    solve    run the transformer on the current leaves and decode
+    estimate mean softmax entropy per leaf, plus a foreground safety band
+    mark     top-k fraction or Dörfler set of the refinable leaves
+    refine   marked leaves split into their 8 children
+    coarsen  8 sibling leaves merge into their parent when all are confident
+    balance  split leaves until neighbors differ by at most one level
+
+It starts from all level-0 cells and stops after `levels` passes or when the
+mesh stops changing. By default the indicator comes from a cheap head on the
+finest-cell grid (indicator="cells"), so the full-resolution decoder runs
+once, after the last pass; indicator="decoder" decodes every pass instead. Each pass after the first conditions its tokens on the
+previous pass's features, averaged over the new leaf (so a child inherits its
+parent's features and a merged parent the mean of its children's).
+
+Uniform mode is one pass with every cell at `uniform_level`, the baseline.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from collections import OrderedDict
+from collections.abc import Sequence
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from mist.models.base_model import MISTModel
+from mist.models.octree.layers import Decoder, Rotary3D, TransformerBlock, cell_centers
+
+MODES = ("uniform", "adaptive")
+MARKING = ("topk", "dorfler")
+INDICATORS = ("cells", "decoder")
+
+
+def upsample(t: torch.Tensor, factor: int) -> torch.Tensor:
+    """Repeat each entry of the last three dims `factor` times along each."""
+    if factor == 1:
+        return t
+    return (
+        t.repeat_interleave(factor, -3).repeat_interleave(factor, -2).repeat_interleave(factor, -1)
+    )
+
+
+def _pool(t: torch.Tensor, k: int, kind: str) -> torch.Tensor:
+    """Average or max pool a (B, C, X, Y, Z) map in k^3 blocks."""
+    if k == 1:
+        return t
+    return F.avg_pool3d(t, k) if kind == "avg" else F.max_pool3d(t, k)
+
+
+class OctreeMesh:
+    """Leaves of a forest of octrees, as a level map (B, X, Y, Z) on the finest grid."""
+
+    def __init__(self, levels: torch.Tensor, n_levels: int):
+        self.levels = levels
+        self.n_levels = n_levels
+
+    def block(self, level: int) -> int:
+        """Edge of a level's cell, in finest cells."""
+        return 2 ** (self.n_levels - 1 - level)
+
+    def leaves(self, level: int) -> torch.Tensor:
+        """(B, grid of `level`) bool: which cells of that level are leaves.
+
+        A cell is a leaf exactly when its first finest cell carries its level,
+        since every leaf's finest cells all carry the leaf's level.
+        """
+        b = self.block(level)
+        return self.levels[:, ::b, ::b, ::b] == level
+
+    def count(self) -> torch.Tensor:
+        """(B,) number of leaves."""
+        return sum(self.leaves(level).flatten(1).sum(1) for level in range(self.n_levels))
+
+    def refine(self, marks: Sequence[torch.Tensor | None]) -> None:
+        """Split the marked leaves; marks[l] is (B, grid of l) bool."""
+        add = torch.zeros_like(self.levels)
+        for level, m in enumerate(marks[: self.n_levels - 1]):
+            if m is not None:
+                add += upsample((m & self.leaves(level)).long(), self.block(level))
+        self.levels = self.levels + add
+
+    def coarsen(self, flags: Sequence[torch.Tensor | None]) -> None:
+        """Merge each group of 8 sibling leaves that are all flagged into their parent."""
+        sub = torch.zeros_like(self.levels)
+        for level in range(1, self.n_levels):
+            f = flags[level]
+            if f is None:
+                continue
+            ok = (f & self.leaves(level)).float()[:, None]
+            group = -F.max_pool3d(-ok, 2)[:, 0]  # 1 where all 8 siblings qualify
+            sub += upsample(group.long(), self.block(level - 1))
+        self.levels = self.levels - sub
+
+    def balance(self) -> int:
+        """Split leaves until neighbors (faces, edges, corners) differ by at most one level.
+
+        Returns the number of leaves split.
+        """
+        split = 0
+        while True:
+            neighbor_max = F.max_pool3d(self.levels.float()[:, None], 3, 1, 1)[:, 0]
+            need = neighbor_max - 1 > self.levels
+            if not need.any():
+                return split
+            add = torch.zeros_like(self.levels)
+            for level in range(self.n_levels - 1):
+                b = self.block(level)
+                at = self.levels == level
+                m = need & at
+                if not m.any():
+                    continue
+                leaf = _pool(m.float()[:, None], b, "max")[:, 0] > 0
+                split += int(leaf.sum())
+                add += upsample(leaf.long(), b) * at
+            self.levels = self.levels + add
+
+    def is_balanced(self) -> bool:
+        neighbor_max = F.max_pool3d(self.levels.float()[:, None], 3, 1, 1)[:, 0]
+        return not bool((neighbor_max - 1 > self.levels).any())
+
+
+class OctreeTokenViT(MISTModel):
+    """ViT over the leaves of an adaptively refined and coarsened octree.
+
+    Args:
+        in_channels, n_classes: Image channels; classes, background included.
+        patch_size: Window, divisible by `coarse`.
+        coarse: Level-0 cell edge. Level l has edge coarse / 2**l.
+        levels: Number of levels; the finest edge is coarse / 2**(levels - 1).
+        dim, depth, heads: Transformer size.
+        mode: "uniform" (one pass, every cell at `uniform_level`, default the
+            finest) or "adaptive".
+        marking: "topk" (split a fraction `refine_frac` of the refinable
+            leaves each pass) or "dorfler" (the smallest set holding a
+            fraction `theta` of their total indicator).
+        train_frac_range: In training with top-k marking, sample the fraction
+            per pass from this range, so the budget can change at inference.
+        band_eps: Leaves whose foreground probability exceeds this, dilated
+            by one cell of their level, are split first and never merged.
+            None turns the band off.
+        merge_tol: Sibling leaves whose mean entropy is below this (in nats)
+            all merge into their parent. None turns merging off.
+        share_refine_weights: If False, passes after the first use their own
+            transformer layers.
+        indicator: "cells" (a linear head on the finest-cell feature grid
+            scores intermediate passes; the decoder runs once) or "decoder"
+            (decode to voxels after every pass and score that).
+
+    Set `profile = True` to record per-stage milliseconds in last_stats["ms"]
+    (synchronizes the GPU between stages, so only for measurement).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 1,
+        n_classes: int = 2,
+        patch_size: Sequence[int] = (128, 128, 128),
+        coarse: int = 16,
+        levels: int = 3,
+        dim: int = 256,
+        depth: int = 8,
+        heads: int = 8,
+        mode: str = "adaptive",
+        uniform_level: int | None = None,
+        marking: str = "topk",
+        refine_frac: float = 0.25,
+        theta: float = 0.6,
+        train_frac_range: tuple[float, float] | None = (0.05, 0.6),
+        band_eps: float | None = None,
+        merge_tol: float | None = 0.01,
+        share_refine_weights: bool = False,
+        indicator: str = "cells",
+    ):
+        super().__init__()
+        if levels < 1 or not isinstance(coarse, int) or coarse < 2:
+            raise ValueError("levels must be positive and coarse must be an integer >= 2.")
+        if dim % heads or dim // heads < 6 or depth < 1:
+            raise ValueError(
+                "dim must be divisible by heads, with head dimension >= 6 and depth >= 1."
+            )
+        if marking not in MARKING:
+            raise ValueError(f"Unknown marking '{marking}'. Choose from {MARKING}.")
+        if n_classes < 2 or len(patch_size) != 3 or any(p <= 0 for p in patch_size):
+            raise ValueError("At least two classes and three positive patch axes are required.")
+        if not 0 <= refine_frac <= 1 or not 0 < theta <= 1:
+            raise ValueError("refine_frac must be in [0, 1] and theta in (0, 1].")
+        if (
+            train_frac_range is not None
+            and not 0 <= train_frac_range[0] <= train_frac_range[1] <= 1
+        ):
+            raise ValueError("train_frac_range must be an ordered pair in [0, 1].")
+        if band_eps is not None and not 0 <= band_eps <= 1:
+            raise ValueError("band_eps must be in [0, 1] or None.")
+        if merge_tol is not None and merge_tol < 0:
+            raise ValueError("merge_tol must be nonnegative (entropy in nats) or None.")
+        if indicator not in INDICATORS:
+            raise ValueError(f"Unknown indicator '{indicator}'. Choose from {INDICATORS}.")
+        if mode not in MODES:
+            raise ValueError(f"Unknown mode '{mode}'. Choose from {MODES}.")
+        finest = coarse // 2 ** (levels - 1)
+        if finest < 2 or finest * 2 ** (levels - 1) != coarse or finest & (finest - 1):
+            raise ValueError(
+                f"coarse={coarse} with {levels} levels must give a power-of-two finest cell >= 2."
+            )
+        if any(p % coarse for p in patch_size):
+            raise ValueError(f"patch_size {tuple(patch_size)} must be divisible by {coarse}.")
+        self.patch_size = tuple(patch_size)
+        self.n_levels = levels
+        self.sizes = [coarse // 2**level for level in range(levels)]
+        self.grids = [tuple(p // s for p in patch_size) for s in self.sizes]
+        self.mode = mode
+        self.uniform_level = levels - 1 if uniform_level is None else uniform_level
+        if not 0 <= self.uniform_level < levels:
+            raise ValueError("uniform_level must index one of the octree levels.")
+        self.marking = marking
+        self.refine_frac = refine_frac
+        self.theta = theta
+        self.train_frac_range = train_frac_range
+        self.band_eps = band_eps
+        self.merge_tol = merge_tol
+        self.indicator = indicator
+        self.profile = False
+
+        self.embeds = nn.ModuleList([nn.Conv3d(in_channels, dim, s, s) for s in self.sizes])
+        self.level_embed = nn.Embedding(levels, dim)
+        self.rope = Rotary3D(dim // heads)
+        self.blocks = nn.ModuleList([TransformerBlock(dim, heads) for _ in range(depth)])
+        self.norm = nn.LayerNorm(dim)
+        if mode == "adaptive" and not share_refine_weights:
+            self.blocks_refine = nn.ModuleList([TransformerBlock(dim, heads) for _ in range(depth)])
+            self.norm_refine = nn.LayerNorm(dim)
+        else:
+            self.blocks_refine = None
+        # Carries the previous pass's features into the next. Zero init.
+        self.parent_proj = nn.Linear(dim, dim)
+        nn.init.zeros_(self.parent_proj.weight)
+        nn.init.zeros_(self.parent_proj.bias)
+        self.decoder = Decoder(dim, in_channels, n_classes, finest)
+        # Per-cell class logits from the finest-cell feature grid, for the
+        # indicator of intermediate passes (and their deep supervision).
+        self.cell_head = (
+            nn.Conv3d(dim, n_classes, 1) if mode == "adaptive" and indicator == "cells" else None
+        )
+
+        scale = torch.tensor(patch_size, dtype=torch.float32)
+        for level, grid in enumerate(self.grids):
+            self.register_buffer(
+                f"centers_{level}", cell_centers(grid).reshape(-1, 3) * scale, persistent=False
+            )
+
+        self.last_stats: dict = {}
+        self.last_levels: torch.Tensor | None = None  # (B, finest grid) level map of the last pass
+        self.reset_training_stats()
+        if mode == "uniform":
+            # Keep checkpoint keys while excluding permanently unused tensors
+            # from optimization and DDP gradient reduction.
+            for level, embed in enumerate(self.embeds):
+                if level != self.uniform_level:
+                    embed.requires_grad_(False)
+            self.parent_proj.requires_grad_(False)
+
+    supports_compile = False  # Mesh extraction and marking have dynamic shapes.
+
+    def get_encoder_state_dict(self) -> OrderedDict:
+        """Encoder keys use the same names as the standalone entropy model."""
+        prefixes = (
+            "embeds.",
+            "level_embed.",
+            "blocks.",
+            "norm.",
+            "blocks_refine.",
+            "norm_refine.",
+            "parent_proj.",
+        )
+        return OrderedDict((k, v) for k, v in self.state_dict().items() if k.startswith(prefixes))
+
+    def reset_training_stats(self) -> None:
+        """Reset counters before an epoch; evaluation does not contribute."""
+        self._training_stats = {}
+        self._training_samples = 0
+
+    def get_training_stats(self) -> dict[str, float]:
+        """Sample-weighted means for this rank's training epoch."""
+        return (
+            {k: v / self._training_samples for k, v in self._training_stats.items()}
+            if self._training_samples
+            else {}
+        )
+
+    def forward_for_memory_estimation(self, x: torch.Tensor) -> torch.Tensor:
+        """Static full-grid pass for MIST's activation planner, including all levels.
+
+        This is only a shape estimate. Training and inference always use forward.
+        Full refinement provides an upper bound on token counts; the planner's
+        usual activation estimate still needs verification on the real GPU.
+        """
+        prev = None
+        levels = [self.uniform_level] if self.mode == "uniform" else range(self.n_levels)
+        for pass_index, level in enumerate(levels):
+            fmap = self.embeds[level](x)
+            tokens = fmap.flatten(2).transpose(1, 2) + self.level_embed.weight[level]
+            if prev is not None:
+                tokens = tokens + self.parent_proj(prev.flatten(2).transpose(1, 2))
+            pos = getattr(self, f"centers_{level}")[None].expand(x.shape[0], -1, -1)
+            h = self._encode(tokens, pos, None, refine=pass_index > 0)
+            fmap = h.transpose(1, 2).reshape(x.shape[0], -1, *self.grids[level])
+            if self.mode == "adaptive" and level < self.n_levels - 1:
+                if self.cell_head is not None:
+                    self.cell_head(upsample(fmap, self._block(level)))
+                else:
+                    self.decoder(upsample(fmap, self._block(level)), x)
+                prev = upsample(fmap, 2)
+        return self.decoder(upsample(fmap, self._block(level)), x)
+
+    # Timing ------------------------------------------------------------------
+
+    def _tick(self, stage: str, device: torch.device) -> None:
+        if not self.profile:
+            return
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        now = time.perf_counter()
+        self._ms[stage] = self._ms.get(stage, 0.0) + 1000 * (now - self._t)
+        self._t = now
+
+    # Tokens <-> finest grid -------------------------------------------------
+
+    def _block(self, level: int) -> int:
+        return 2 ** (self.n_levels - 1 - level)
+
+    def _embed(self, x: torch.Tensor, level: int, leaf: torch.Tensor) -> torch.Tensor:
+        """Embed only the leaf cells of a level: (M, D) in (sample, cell) order.
+
+        The same linear map as the level's strided convolution, applied to the
+        selected cells' voxels instead of to every cell.
+        """
+        conv = self.embeds[level]
+        size = self.sizes[level]
+        b, c = x.shape[:2]
+        gx, gy, gz = self.grids[level]
+        patches = x.reshape(b, c, gx, size, gy, size, gz, size).permute(0, 2, 4, 6, 1, 3, 5, 7)
+        patches = patches.reshape(b, gx * gy * gz, c * size**3)[leaf]
+        return F.linear(patches, conv.weight.reshape(conv.out_channels, -1), conv.bias)
+
+    def _tokens(self, x: torch.Tensor, mesh: OctreeMesh, prev: torch.Tensor | None):
+        """Leaf tokens, voxel positions and a padding mask, ordered by level per sample."""
+        b = x.shape[0]
+        per_sample: list[list[torch.Tensor]] = [[] for _ in range(b)]
+        per_sample_pos: list[list[torch.Tensor]] = [[] for _ in range(b)]
+        layout = []  # per level: (leaf mask (B, n_l), counts (B,)) or None
+        for level in range(self.n_levels):
+            leaf = mesh.leaves(level).flatten(1)
+            counts = leaf.sum(1)
+            if not bool(counts.any()):
+                layout.append(None)
+                continue
+            layout.append((leaf, counts))
+            feat = self._embed(x, level, leaf) + self.level_embed.weight[level]
+            if prev is not None:
+                parent = _pool(prev, self._block(level), "avg").flatten(2).transpose(1, 2)[leaf]
+                feat = feat + self.parent_proj(parent)
+            centers = getattr(self, f"centers_{level}")
+            for i, part in enumerate(feat.split(counts.tolist())):
+                per_sample[i].append(part)
+                per_sample_pos[i].append(centers[leaf[i]])
+        seqs = [torch.cat(s) for s in per_sample]
+        lengths = [len(s) for s in seqs]
+        tokens = nn.utils.rnn.pad_sequence(seqs, batch_first=True)
+        pos = nn.utils.rnn.pad_sequence([torch.cat(p) for p in per_sample_pos], batch_first=True)
+        mask = None
+        if len(set(lengths)) > 1:
+            t = torch.arange(tokens.shape[1], device=x.device)
+            mask = t[None] < torch.tensor(lengths, device=x.device)[:, None]
+        return tokens, pos, mask, layout, lengths
+
+    def _to_grid(self, h: torch.Tensor, mesh: OctreeMesh, layout, lengths) -> torch.Tensor:
+        """Leaf features (B, T, D) -> finest grid map (B, D, X, Y, Z), each leaf copied over its cells."""
+        b, _, d = h.shape
+        out = h.new_zeros(b, d, *self.grids[-1])
+        offsets = [0] * b
+        for level, entry in enumerate(layout):
+            if entry is None:
+                continue
+            leaf, counts = entry
+            source = torch.cat(
+                [h[i, offsets[i] : offsets[i] + int(c)] for i, c in enumerate(counts)]
+            )
+            offsets = [o + int(c) for o, c in zip(offsets, counts, strict=True)]
+            dense = h.new_zeros(b, leaf.shape[1], d).masked_scatter(
+                leaf[..., None].expand(-1, -1, d), source
+            )
+            dense = dense.transpose(1, 2).reshape(b, d, *self.grids[level])
+            out = out + upsample(dense, self._block(level)) * (mesh.levels == level)[:, None]
+        return out
+
+    def _encode(self, tokens, pos, mask, refine: bool) -> torch.Tensor:
+        rope = self.rope(pos)
+        attn_mask = None if mask is None else mask[:, None, None, :]
+        if refine and self.blocks_refine is not None:
+            blocks, norm = self.blocks_refine, self.norm_refine
+        else:
+            blocks, norm = self.blocks, self.norm
+        for block in blocks:
+            tokens = block(tokens, rope, attn_mask)
+        return norm(tokens)
+
+    # Estimate and mark --------------------------------------------------------
+
+    @torch.no_grad()
+    def estimate(self, logits: torch.Tensor) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Per-level score (mean entropy) and safety band, each (B, grid of l).
+
+        logits: voxel logits (B, C, *patch_size) or finest-cell logits
+        (B, C, *finest grid); voxel maps are pooled to finest cells first.
+        """
+        p = logits.float().softmax(dim=1)
+        entropy = -(p * p.clamp_min(1e-8).log()).sum(dim=1, keepdim=True)
+        fg = 1.0 - p[:, :1]
+        if tuple(logits.shape[2:]) != self.grids[-1]:
+            finest = self.sizes[-1]
+            entropy, fg = F.avg_pool3d(entropy, finest), F.max_pool3d(fg, finest)
+        scores, bands = [], []
+        for level in range(self.n_levels):
+            k = self._block(level)
+            scores.append(_pool(entropy, k, "avg")[:, 0])
+            if self.band_eps is None:
+                bands.append(torch.zeros_like(scores[-1], dtype=torch.bool))
+            else:
+                hot = (_pool(fg, k, "max") > self.band_eps).float()
+                bands.append(F.max_pool3d(hot, 3, 1, 1)[:, 0] > 0)
+        return scores, bands
+
+    @torch.no_grad()
+    def mark(self, mesh: OctreeMesh, scores, bands) -> list[torch.Tensor]:
+        """Choose leaves to split, per sample, among leaves above the finest level."""
+        refinable = list(range(self.n_levels - 1))
+        cand = [mesh.leaves(level).flatten(1) for level in refinable]
+        marks = [torch.zeros_like(c) for c in cand]
+        frac = self.refine_frac
+        if self.training and self.marking == "topk" and self.train_frac_range is not None:
+            frac = random.uniform(*self.train_frac_range)
+        for i in range(mesh.levels.shape[0]):
+            idx = [c[i].nonzero()[:, 0] for c in cand]
+            s = torch.cat([scores[level].flatten(1)[i, idx[level]] for level in refinable])
+            band = torch.cat([bands[level].flatten(1)[i, idx[level]] for level in refinable])
+            n = len(s)
+            if n == 0:
+                continue
+            if self.marking == "topk":
+                k = min(n, max(0, round(frac * n)))
+                chosen = torch.zeros(n, dtype=torch.bool, device=s.device)
+                if k:
+                    chosen[(s + band.float() * 1e3).topk(k).indices] = True
+            elif self.marking == "dorfler":
+                ordered, order = s.sort(descending=True)
+                cumulative = ordered.cumsum(0)
+                k = int((cumulative < self.theta * cumulative[-1]).sum()) + 1
+                chosen = band.clone()
+                chosen[order[:k]] = True
+            else:
+                raise ValueError(f"Unknown marking '{self.marking}'. Choose from {MARKING}.")
+            for level, part in zip(refinable, chosen.split([len(j) for j in idx]), strict=True):
+                marks[level][i, idx[level]] = part
+        return [
+            m.reshape(mesh.levels.shape[0], *self.grids[level])
+            for level, m in zip(refinable, marks, strict=True)
+        ]
+
+    # Forward ------------------------------------------------------------------
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
+        """Logits in eval; in training a dict with "prediction" and the earlier passes' logits."""
+        if x.ndim != 5 or tuple(x.shape[2:]) != self.patch_size:
+            raise ValueError(f"Expected (B, C, {self.patch_size}), got {tuple(x.shape)}.")
+        b = x.shape[0]
+        self._ms, self._t = {}, time.perf_counter()
+        start = self.uniform_level if self.mode == "uniform" else 0
+        mesh = OctreeMesh(
+            torch.full((b, *self.grids[-1]), start, dtype=torch.long, device=x.device),
+            self.n_levels,
+        )
+        max_passes = 1 if self.mode == "uniform" else self.n_levels
+        cells = self.mode == "adaptive" and self.indicator == "cells"
+
+        aux, prev, logits = [], None, None
+        active = torch.ones(b, dtype=torch.bool, device=x.device)
+        stats = {"tokens": 0.0, "passes": 0, "split": 0, "merged": 0, "balance_splits": 0}
+        tokens_per_pass = []
+        padded_tokens = 0
+        attention_pairs = 0
+        for p in range(max_passes):
+            tokens, pos, mask, layout, lengths = self._tokens(x, mesh, prev)
+            self._tick("embed", x.device)
+            h = self._encode(tokens, pos, mask, refine=p > 0)
+            self._tick("transformer", x.device)
+            updated = self._to_grid(h, mesh, layout, lengths)
+            # A sample whose mesh has converged keeps its final features while
+            # other samples continue. Its prediction must not depend on the
+            # number of passes needed by another sample in the batch.
+            prev = (
+                updated
+                if prev is None
+                else torch.where(active[:, None, None, None, None], updated, prev)
+            )
+            stats["tokens"] += sum(lengths) / b
+            tokens_per_pass.append(sum(lengths) / b)
+            padded_tokens += tokens.shape[1]
+            attention_pairs += tokens.shape[1] ** 2
+            stats["passes"] += 1
+            last_levels = mesh.levels.detach()
+            if p == max_passes - 1:
+                break
+
+            # Estimate from a cheap per-cell prediction, or from a full decode.
+            if cells:
+                step_logits = self.cell_head(prev)
+            else:
+                step_logits = self.decoder(prev, x)
+            aux.append(step_logits)
+            scores, bands = self.estimate(step_logits)
+            self._tick("estimate", x.device)
+
+            marks = self.mark(mesh, scores, bands)
+            marks = [mark & active[:, None, None, None] for mark in marks]
+            mesh.refine(marks)
+            stats["split"] += int(sum(m.sum() for m in marks)) / b
+            if self.merge_tol is not None:
+                flags = [None] + [
+                    (scores[level] < self.merge_tol) & ~bands[level] & active[:, None, None, None]
+                    for level in range(1, self.n_levels)
+                ]
+                mid = mesh.count()
+                mesh.coarsen(flags)
+                stats["merged"] += int((mid - mesh.count()).sum()) / 7 / b
+            stats["balance_splits"] += mesh.balance() / b
+            active = active & (last_levels != mesh.levels).flatten(1).any(1)
+            unchanged = not bool(active.any())
+            self._tick("mesh", x.device)
+            if unchanged:
+                # The mesh is final: decode this pass's features (reused if
+                # the indicator already decoded them).
+                if not cells:
+                    logits = aux.pop()
+                break
+
+        if logits is None:
+            logits = self.decoder(prev, x)
+        self._tick("decoder", x.device)
+
+        self.last_levels = last_levels
+        leaves = [
+            self.last_levels.eq(level).sum().item() / self._block(level) ** 3 / b
+            for level in range(self.n_levels)
+        ]
+        self.last_stats = {
+            **stats,
+            "leaves": sum(leaves),
+            "leaves_per_level": leaves,
+            "tokens_per_pass": tokens_per_pass,
+            "padded_tokens": padded_tokens,
+            "attention_pairs": attention_pairs,
+        }
+        if self.profile:
+            self.last_stats["ms"] = dict(self._ms)
+        if self.training:
+            # Conditional embeddings/refiner/heads can be absent on an unchanged
+            # mesh. A zero dependency gives DDP zero gradients for those tensors
+            # while keeping refinement decisions detached from the loss.
+            zero = sum(
+                parameter.reshape(-1)[0] * 0
+                for parameter in self.parameters()
+                if parameter.requires_grad
+            )
+            logits = logits + zero
+            for key, value in {
+                **stats,
+                "leaves": sum(leaves),
+                "padded_tokens": padded_tokens,
+                "attention_pairs": attention_pairs,
+                **{f"leaves_level_{level}": n for level, n in enumerate(leaves)},
+                **{f"tokens_pass_{p}": n for p, n in enumerate(tokens_per_pass)},
+            }.items():
+                self._training_stats[key] = self._training_stats.get(key, 0.0) + b * value
+            self._training_samples += b
+            # MIST's DeepSupervisionLoss handles interpolation of cell logits.
+            return {"prediction": logits, "deep_supervision": aux}
+        return logits

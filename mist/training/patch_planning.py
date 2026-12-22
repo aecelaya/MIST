@@ -40,7 +40,7 @@ AUTO = "auto"
 _ACTIVATION_LAYERS = (nn.Conv3d, nn.ConvTranspose3d, nn.Linear)
 
 # What every patch axis must be divisible by, for networks with a fixed design.
-_FIXED_DIVISORS = {"mednext": 16, "swinunetr": 32, "primus": 8}
+_FIXED_DIVISORS = {"mednext": 16, "swinunetr": 32, "primus": 8, "octree": 16}
 
 # Patch used to measure networks that can't run on PyTorch's meta device. Their
 # fixed design makes activations proportional to patch volume.
@@ -118,7 +118,8 @@ def _count_activations(
         if isinstance(module, _ACTIVATION_LAYERS)
     ]
     with torch.no_grad():
-        model(torch.empty(1, in_channels, *patch_size, device=device))
+        forward = getattr(model, "forward_for_memory_estimation", model)
+        forward(torch.empty(1, in_channels, *patch_size, device=device))
     for hook in hooks:
         hook.remove()
     return NetworkEstimate(float(total[0]), sum(p.numel() for p in model.parameters()))

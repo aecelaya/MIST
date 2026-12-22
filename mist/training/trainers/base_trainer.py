@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import json
 import math
 import os
 import random
@@ -846,7 +847,12 @@ class BaseTrainer(ABC):
         # add "_orig_mod." to the name of every weight in the checkpoints. Configs
         # from before this setting don't have it, and train as they always have.
         if hardware.resolve_compile(training.get("compile", False)):
-            model.compile()
+            if getattr(model, "supports_compile", True):
+                model.compile()
+            elif rank == 0:
+                print_warning(
+                    f"{type(model).__name__} uses dynamic meshes; running without torch.compile."
+                )
 
         # Set up model for distributed data parallel training. device_ids only
         # makes sense for a CUDA/ROCm rank. fit() always trains on one process on
@@ -1208,6 +1214,9 @@ class BaseTrainer(ABC):
 
             # Set up model for training.
             state["model"].train()
+            stats_model = state["model"].module if use_ddp else state["model"]
+            if hasattr(stats_model, "reset_training_stats"):
+                stats_model.reset_training_stats()
 
             # Run the training steps for this epoch. Rank 0 shows a progress
             # bar; other ranks run the same steps silently.
@@ -1364,6 +1373,27 @@ class BaseTrainer(ABC):
                     logs_writer.add_scalar("alpha", float(state["alpha"]), epoch + 1)
 
                 logs_writer.flush()
+
+                if hasattr(stats_model, "get_training_stats"):
+                    # Training-only, sample-weighted counters from rank zero.
+                    # Validation forwards update last_stats but not these means.
+                    mesh_stats = stats_model.get_training_stats()
+                    for key, value in mesh_stats.items():
+                        logs_writer.add_scalar(f"model_stats/{key}", value, epoch + 1)
+                    with (self.logs_dir / f"model_stats_fold_{fold}.jsonl").open("a") as stream:
+                        stream.write(
+                            json.dumps(
+                                {
+                                    "epoch": epoch + 1,
+                                    "global_step": state["global_step"],
+                                    "rank": rank,
+                                    "train_loss": float(train_mean_loss),
+                                    **mesh_stats,
+                                }
+                            )
+                            + "\n"
+                        )
+                    logs_writer.flush()
 
                 # Reset states of running losses for the next epoch.
                 running_train_loss.reset_states()

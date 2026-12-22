@@ -98,7 +98,7 @@ def measure_steps(
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "cpu")
     model = get_model_from_registry(architecture, **model_kwargs).to(device).train()
-    if compiled:
+    if compiled and getattr(model, "supports_compile", True):
         model.compile()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     shape = (batch_size, model_kwargs["in_channels"], *model_kwargs["patch_size"])
