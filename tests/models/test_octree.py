@@ -47,7 +47,7 @@ def test_multiclass_training_and_evaluation(name, refine_frac):
     label[:, :, 14:18, 14:18, 14:18] = 2
     out = model.train()(x)
     assert out["prediction"].shape == (2, 3, 32, 32, 32)
-    assert all(a.shape == (2, 3, 8, 8, 8) for a in out["deep_supervision"])
+    assert all(a.shape == (2, 3, 4, 4, 4) for a in out["deep_supervision"])
     loss = DeepSupervisionLoss(get_loss("dice_ce")())(
         y_true=label, y_pred=out["prediction"], y_supervision=out["deep_supervision"]
     )
@@ -75,15 +75,16 @@ def test_multiclass_training_and_evaluation(name, refine_frac):
 def test_every_leaf_can_refine_through_three_passes():
     model = build(refine_frac=1.0, merge_tol=None).eval()
     model(torch.randn(1, 1, 32, 32, 32))
-    assert model.last_stats["tokens_per_pass"] == [8, 64, 512]
-    assert model.last_stats["leaves"] == 512
+    assert model.sizes == [32, 16, 8]
+    assert model.last_stats["tokens_per_pass"] == [1, 8, 64]
+    assert model.last_stats["leaves"] == 64
     assert model.last_levels.eq(2).all()
 
 
 def test_entropy_accounts_for_all_three_classes():
     model = build()
     # Equally probable liver/tumor is uncertain despite confident foreground.
-    logits = torch.tensor([-30.0, 0.0, 0.0]).view(1, 3, 1, 1, 1).expand(1, 3, 8, 8, 8)
+    logits = torch.tensor([-30.0, 0.0, 0.0]).view(1, 3, 1, 1, 1).expand(1, 3, *model.grids[-1])
     scores, bands = model.estimate(logits)
     assert all(torch.allclose(s, torch.full_like(s, torch.log(torch.tensor(2.0)))) for s in scores)
     assert all(not band.any() for band in bands)
@@ -144,11 +145,53 @@ def test_padding_does_not_change_a_samples_prediction():
 
 @pytest.mark.parametrize("name", ["octree-adaptive", "octree-uniform-fine"])
 def test_memory_planner_uses_static_full_grids(name):
-    assert patch_planning.axis_divisors(name, [128] * 3, [1] * 3) == [16] * 3
+    assert patch_planning.axis_divisors(name, [128] * 3, [1] * 3) == [32] * 3
     args = (name, 1, 3, [32] * 3, [1] * 3)
     meta = patch_planning._count_activations(*args, "meta")
     real = patch_planning._count_activations(*args, "cpu")
     assert meta == real and meta.activations > 0
+
+
+@pytest.mark.parametrize("name", ["octree-adaptive", "octree-uniform-fine"])
+def test_default_full_size_mesh_has_eight_voxel_finest_cells(name):
+    with torch.device("meta"):
+        model = get_model_from_registry(name, in_channels=1, out_channels=3, patch_size=[128] * 3)
+    assert model.sizes == [32, 16, 8]
+    assert model.grids == [(4, 4, 4), (8, 8, 8), (16, 16, 16)]
+    if name == "octree-uniform-fine":
+        assert model.uniform_level == 2
+
+
+@pytest.mark.parametrize("name", ["octree-adaptive", "octree-uniform-fine"])
+def test_automatic_planning_produces_a_valid_default_mesh(name):
+    plan = patch_planning.plan_patch_and_batch(
+        architecture=name,
+        in_channels=1,
+        out_channels=3,
+        median_size=[160, 112, 80],
+        target_spacing=[1] * 3,
+        gpu_memory_bytes=16 * 1024**3,
+        amp=True,
+        num_cases=100,
+        batch_size=2,
+    )
+    assert all(p <= m for p, m in zip(plan.patch_size, [160, 112, 80], strict=True))
+    assert all(p % 32 == 0 for p in plan.patch_size)
+    with torch.device("meta"):
+        model = get_model_from_registry(
+            name, in_channels=1, out_channels=3, patch_size=plan.patch_size
+        )
+    assert model.sizes == [32, 16, 8]
+
+
+def test_explicit_legacy_cell_sizes_remain_loadable():
+    model = build(coarse=16, refine_frac=1.0, merge_tol=None).eval()
+    model.load_state_dict(build(coarse=16).state_dict())
+    with torch.no_grad():
+        output = model(torch.randn(1, 1, 32, 32, 32))
+    assert model.sizes == [16, 8, 4]
+    assert model.last_stats["tokens_per_pass"] == [8, 64, 512]
+    assert output.shape == (1, 3, 32, 32, 32)
 
 
 def _ddp_worker(rank, rendezvous):

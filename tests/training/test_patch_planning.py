@@ -138,6 +138,8 @@ def test_activation_factor(amp, bf16_factor, expected):
         ("mednext-base", [16, 16, 16]),
         ("swinunetr-base", [32, 32, 32]),
         ("primus-large", [8, 8, 8]),
+        ("octree-adaptive", [32, 32, 32]),
+        ("octree-uniform-fine", [32, 32, 32]),
         ("nnunet-plain", [64, 64, 64]),
         ("nnunet-res", [32, 32, 32]),
     ],

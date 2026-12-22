@@ -14,11 +14,11 @@ def _build(mode: str, **kwargs) -> OctreeTokenViT:
 
 @register_model("octree-adaptive")
 def create_octree_adaptive(**kwargs) -> OctreeTokenViT:
-    """Three-pass uncertainty refinement with a shared voxel decoder."""
+    """Uncertainty refinement over 32, 16, and 8 voxel cells by default."""
     return _build("adaptive", **kwargs)
 
 
 @register_model("octree-uniform-fine")
 def create_octree_uniform_fine(**kwargs) -> OctreeTokenViT:
-    """One-pass uniform mesh, at the finest level by default."""
+    """One-pass uniform mesh, with 8 voxel cells at the default finest level."""
     return _build("uniform", **kwargs)

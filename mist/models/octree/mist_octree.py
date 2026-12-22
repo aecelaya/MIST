@@ -5,6 +5,8 @@ The window is covered by a forest of octrees. Level 0 cells have edge
 are the tokens. The mesh is stored as a level map on the finest grid: each
 finest cell holds the level of the leaf that covers it. Splitting, merging
 and 2:1 balance are then pooling and upsampling operations on that map.
+The default hierarchy uses cell edges of 32, 16, and 8 voxels. A uniform
+finest-level mesh therefore has 4,096 tokens in a 128-cubed window.
 
 Adaptive mode is the AMR loop, one transformer pass per iteration:
 
@@ -138,7 +140,7 @@ class OctreeTokenViT(MISTModel):
     Args:
         in_channels, n_classes: Image channels; classes, background included.
         patch_size: Window, divisible by `coarse`.
-        coarse: Level-0 cell edge. Level l has edge coarse / 2**l.
+        coarse: Level-0 cell edge, default 32 voxels. Level l has edge coarse / 2**l.
         levels: Number of levels; the finest edge is coarse / 2**(levels - 1).
         dim, depth, heads: Transformer size.
         mode: "uniform" (one pass, every cell at `uniform_level`, default the
@@ -168,7 +170,7 @@ class OctreeTokenViT(MISTModel):
         in_channels: int = 1,
         n_classes: int = 2,
         patch_size: Sequence[int] = (128, 128, 128),
-        coarse: int = 16,
+        coarse: int = 32,
         levels: int = 3,
         dim: int = 256,
         depth: int = 8,

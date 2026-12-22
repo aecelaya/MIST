@@ -40,7 +40,7 @@ AUTO = "auto"
 _ACTIVATION_LAYERS = (nn.Conv3d, nn.ConvTranspose3d, nn.Linear)
 
 # What every patch axis must be divisible by, for networks with a fixed design.
-_FIXED_DIVISORS = {"mednext": 16, "swinunetr": 32, "primus": 8, "octree": 16}
+_FIXED_DIVISORS = {"mednext": 16, "swinunetr": 32, "primus": 8, "octree": 32}
 
 # Patch used to measure networks that can't run on PyTorch's meta device. Their
 # fixed design makes activations proportional to patch volume.
