@@ -11,6 +11,7 @@ from mist.loss_functions.loss_registry import get_loss
 from mist.models.model_loader import load_model_from_config, load_pretrained_encoder
 from mist.models.model_registry import get_model_from_registry
 from mist.models.octree.mist_octree import OctreeMesh
+from mist.models.octree.tokenizer import CNNTokenizer
 from mist.training import patch_planning
 
 
@@ -158,7 +159,7 @@ def test_default_full_size_mesh_has_eight_voxel_finest_cells(name):
         model = get_model_from_registry(name, in_channels=1, out_channels=3, patch_size=[128] * 3)
     assert model.sizes == [32, 16, 8]
     assert model.grids == [(4, 4, 4), (8, 8, 8), (16, 16, 16)]
-    assert model.tokenizer_kind == "cnn"
+    assert isinstance(model.tokenizer, CNNTokenizer)
     if name == "octree-uniform-fine":
         assert model.uniform_level == 2
 
@@ -183,25 +184,6 @@ def test_automatic_planning_produces_a_valid_default_mesh(name):
             name, in_channels=1, out_channels=3, patch_size=plan.patch_size
         )
     assert model.sizes == [32, 16, 8]
-
-
-def test_explicit_legacy_cell_sizes_remain_loadable():
-    model = build(coarse=16, tokenizer="linear", refine_frac=1.0, merge_tol=None).eval()
-    model.load_state_dict(build(coarse=16, tokenizer="linear").state_dict())
-    calls = []
-    original = model._tokens
-
-    def capture(x, mesh, previous):
-        calls.append(1)
-        return original(x, mesh, previous)
-
-    model._tokens = capture
-    with torch.no_grad():
-        output = model(torch.randn(1, 1, 32, 32, 32))
-    assert len(calls) == 3
-    assert model.sizes == [16, 8, 4]
-    assert model.last_stats["tokens_per_pass"] == [8, 64, 512]
-    assert output.shape == (1, 3, 32, 32, 32)
 
 
 def test_cnn_features_are_cached_once_and_do_not_persist_between_windows():
@@ -293,12 +275,12 @@ def test_parent_feature_scale_is_controlled_after_projection_grows():
 
 
 @pytest.mark.parametrize("ddp_prefix", [False, True])
-def test_native_loader_recognizes_original_linear_checkpoints(tmp_path, ddp_prefix):
-    model = build(coarse=16, tokenizer="linear").eval()
+def test_native_loader_roundtrips_cnn_checkpoints(tmp_path, ddp_prefix):
+    model = build().eval()
     state = model.state_dict()
     if ddp_prefix:
         state = {"module." + key: value for key, value in state.items()}
-    path = tmp_path / "old.pt"
+    path = tmp_path / "cnn.pt"
     torch.save(state, path)
     config = {
         "model": {
@@ -306,17 +288,17 @@ def test_native_loader_recognizes_original_linear_checkpoints(tmp_path, ddp_pref
             "params": {
                 "in_channels": 1,
                 "out_channels": 3,
-                "coarse": 16,
                 "dim": 48,
                 "depth": 1,
                 "heads": 4,
                 "train_frac_range": None,
+                "tokenizer_width": 4,
             },
         },
         "spatial_config": {"patch_size": [32] * 3, "target_spacing": [1] * 3},
     }
     loaded = load_model_from_config(str(path), config).eval()
-    assert loaded.tokenizer_kind == "linear" and loaded.sizes == [16, 8, 4]
+    assert isinstance(loaded.tokenizer, CNNTokenizer) and loaded.sizes == [32, 16, 8]
     for key, value in model.state_dict().items():
         assert torch.equal(loaded.state_dict()[key], value)
 

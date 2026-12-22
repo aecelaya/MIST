@@ -407,19 +407,10 @@ def load_model_from_config(
     # Build model from registry. Merge spatial_config so adaptive architectures
     # receive patch_size and target_spacing alongside model-specific params.
     model_kwargs = {**config["model"]["params"], **config["spatial_config"]}
-    state_dict = None
-    if config["model"]["architecture"].startswith("octree-") and "tokenizer" not in model_kwargs:
-        # Original octree configs predate the CNN tokenizer. Infer only this
-        # missing architecture choice from their weights; never reinterpret
-        # an explicitly configured tokenizer or the saved cell hierarchy.
-        state_dict = torch.load(weights_path, weights_only=True, map_location="cpu")
-        if any(key.removeprefix("module.").startswith("embeds.") for key in state_dict):
-            model_kwargs["tokenizer"] = "linear"
     model = get_model_from_registry(config["model"]["architecture"], **model_kwargs)
 
     # Load checkpoint weights.
-    if state_dict is None:
-        state_dict = torch.load(weights_path, weights_only=True, map_location="cpu")
+    state_dict = torch.load(weights_path, weights_only=True, map_location="cpu")
 
     # If keys come from DDP, strip 'module.' prefix.
     if any(k.startswith("module.") for k in state_dict.keys()):

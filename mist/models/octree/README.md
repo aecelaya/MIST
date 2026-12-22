@@ -42,7 +42,6 @@ path includes the CNN once and the selected transformer passes.
 
 Both registered models accept the same tokenizer parameters:
 
-- `tokenizer`: `"cnn"` by default; `"linear"` selects the original raw-patch model.
 - `tokenizer_width`: CNN stem width, default 16.
 - `parent_gate_init`: initial CNN parent residual gate in `[0, 1)`, default 0.1.
 - `coarse`, `levels`: default 32 and 3; their cell sizes determine the pyramid
@@ -52,16 +51,3 @@ Use the same width, hierarchy, transformer dimensions and input channels for
 an adaptive/uniform comparison. The tokenizer accepts no dataset-specific
 labels, crop rules or masks. The auxiliary-loss contract is the existing MIST
 deep-supervision contract; this tokenizer change does not alter that objective.
-
-## Original checkpoints
-
-Original raw-patch checkpoints require `tokenizer="linear"` and their saved
-cell hierarchy, commonly 16³ → 8³ → 4³. This mode retains the original parameter
-names and parent-feature behavior. MIST's inference model loader recognizes
-original `embeds.*` weights when an old configuration has no tokenizer field.
-For direct model construction or resuming an original training checkpoint,
-explicitly set `tokenizer="linear"` in its configuration.
-
-CNN and raw-patch tokenizers have different parameters; full checkpoints are
-not interchangeable. Changing an old checkpoint's cell sizes also changes
-the embeddings and decoder and is not a valid way to evaluate a new hierarchy.
