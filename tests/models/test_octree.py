@@ -4,13 +4,15 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from mist.loss_functions.deep_supervision_wrapper import DeepSupervisionLoss
 from mist.loss_functions.loss_registry import get_loss
 from mist.models.model_loader import load_model_from_config, load_pretrained_encoder
 from mist.models.model_registry import get_model_from_registry
-from mist.models.octree.mist_octree import OctreeMesh
+from mist.models.octree.layers import Rotary3D, TransformerBlock, apply_rotary
+from mist.models.octree.mist_octree import OctreeMesh, _pool, upsample
 from mist.models.octree.tokenizer import CNNTokenizer
 from mist.training import patch_planning
 
@@ -110,6 +112,156 @@ def test_mesh_split_merge_and_balance():
     assert mesh.balance() > 0 and mesh.is_balanced()
 
 
+def _iterative_balance_reference(mesh):
+    """Original iterative algorithm, independent of the three-level shortcut."""
+    splits = 0
+    while True:
+        neighbors = F.max_pool3d(mesh.levels.float()[:, None], 3, 1, 1)[:, 0]
+        need = neighbors - 1 > mesh.levels
+        if not need.any():
+            return splits
+        add = torch.zeros_like(mesh.levels)
+        for level in range(mesh.n_levels - 1):
+            at = mesh.levels == level
+            mark = need & at
+            if not mark.any():
+                continue
+            leaves = _pool(mark.float()[:, None], mesh.block(level), "max")[:, 0] > 0
+            splits += int(leaves.sum())
+            add += upsample(leaves.long(), mesh.block(level)) * at
+        mesh.levels = mesh.levels + add
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3, 4])
+def test_device_balance_matches_iterative_reference(levels):
+    torch.manual_seed(7)
+    edge = 2**levels
+    mesh = OctreeMesh(torch.zeros(2, edge, edge, edge, dtype=torch.long), levels)
+    for _ in range(levels):
+        marks = [mesh.leaves(level) & (torch.rand_like(mesh.leaves(level).float()) > 0.6)
+                 for level in range(levels - 1)]
+        mesh.refine(marks)
+    reference = OctreeMesh(mesh.levels.clone(), levels)
+    expected_splits = _iterative_balance_reference(reference)
+    actual = mesh.balance_tensor()
+    assert actual.ndim == 0 and actual.dtype == torch.long
+    assert int(actual) == expected_splits
+    assert torch.equal(mesh.levels, reference.levels) and mesh.is_balanced()
+    assert mesh.balance() == 0
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+@pytest.mark.parametrize("batch", [1, 2, 4])
+def test_regular_grid_tokens_match_indexed_path(level, batch):
+    model = build(coarse=16).eval()
+    image = torch.randn(batch, 1, 32, 32, 32)
+    with torch.no_grad():
+        features = model._image_features(image)
+        regular = OctreeMesh(torch.full((batch, *model.grids[-1]), level), 3)
+        regular._uniform_level = level
+        indexed = OctreeMesh(regular.levels.clone(), 3)
+        fast = model._tokens(image, regular, None, features)
+        slow = model._tokens(image, indexed, None, features)
+        assert torch.equal(fast[0], slow[0]) and torch.equal(fast[1], slow[1])
+        assert fast[2] is None and slow[2] is None and fast[4] == slow[4]
+        h = torch.randn(batch, fast[4][0], 5)
+        actual = model._to_grid(h, regular, fast[3], fast[4])
+        expected = model._to_grid(h, indexed, slow[3], slow[4])
+        assert torch.equal(actual, expected) and actual.is_contiguous()
+    regular.refine([torch.zeros_like(regular.leaves(i)) for i in range(2)])
+    assert regular._uniform_level is None
+    assert regular._token_layout is None
+
+
+@pytest.mark.parametrize("marking", ["topk", "dorfler"])
+@pytest.mark.parametrize("tied_scores", [False, True])
+def test_marking_reuses_leaf_indices_without_changing_decisions(marking, tied_scores):
+    model = build(coarse=16, marking=marking, band_eps=None).eval()
+    mesh = OctreeMesh(torch.zeros(2, *model.grids[-1], dtype=torch.long), 3)
+    marks = [torch.zeros_like(mesh.leaves(i)) for i in range(2)]
+    marks[0][1, 0, 0, 0] = True
+    mesh.refine(marks)
+    marks = [torch.zeros_like(mesh.leaves(i)) for i in range(2)]
+    marks[1][1, 0, 0, 0] = True
+    mesh.refine(marks)
+    image = torch.randn(2, 1, 32, 32, 32)
+    with torch.no_grad():
+        model._tokens(image, mesh, None, model._image_features(image))
+    assert mesh._token_layout is not None
+    reference = OctreeMesh(mesh.levels.clone(), 3)
+    logits = torch.zeros(2, 3, *model.grids[-1]) if tied_scores else torch.randn(2, 3, *model.grids[-1])
+    scores, bands = model.estimate(logits)
+    actual = model.mark(mesh, scores, bands)
+    expected = model.mark(reference, scores, bands)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("head_dim,heads", [(6, 1), (12, 4), (32, 8)])
+def test_packed_rotary_matches_separate_queries_and_keys(dtype, head_dim, heads):
+    packed = torch.randn(3, 7, 3, heads, head_dim).to(dtype).permute(2, 0, 3, 1, 4)
+    rope = Rotary3D(head_dim)(torch.randn(3, 7, 3) * 128)
+    expected = [apply_rotary(part, *rope) for part in packed[:2]]
+    cached = tuple(component.to(dtype) for component in rope)
+    actual = apply_rotary(packed[:2], *cached)
+    assert torch.equal(actual[0], expected[0]) and torch.equal(actual[1], expected[1])
+
+
+def test_transformer_block_matches_separate_rotary_reference():
+    block = TransformerBlock(48, 4)
+    x = torch.randn(2, 13, 48)
+    rope = Rotary3D(12)(torch.randn(2, 13, 3) * 128)
+    mask = torch.ones(2, 1, 1, 13, dtype=torch.bool)
+    mask[0, :, :, 9:] = False
+    for amp in [False, True]:
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+            qkv = block.qkv(block.norm1(x)).reshape(2, 13, 3, 4, 12)
+            q, k, v = qkv.permute(2, 0, 3, 1, 4)
+            q, k = apply_rotary(q, *rope), apply_rotary(k, *rope)
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            first = x + block.proj(attn.transpose(1, 2).reshape(2, 13, 48))
+            expected = first + block.mlp(block.norm2(first))
+            cached = tuple(component.to(torch.bfloat16 if amp else x.dtype) for component in rope)
+            actual = block(x, cached, mask)
+        assert torch.equal(actual, expected)
+
+
+def test_leaf_grid_scatter_preserves_ragged_features_and_gradients():
+    model = build(coarse=16).eval()
+    mesh = OctreeMesh(torch.zeros(2, *model.grids[-1], dtype=torch.long), 3)
+    marks = [torch.zeros_like(mesh.leaves(level)) for level in range(2)]
+    marks[0][1, 0, 0, 0] = True
+    mesh.refine(marks)
+    # One sample is entirely coarse; the other includes all three levels.
+    marks = [torch.zeros_like(mesh.leaves(level)) for level in range(2)]
+    marks[1][1, 0, 0, 0] = True
+    mesh.refine(marks)
+    mesh.balance()
+    x = torch.randn(2, 1, 32, 32, 32)
+    with torch.no_grad():
+        _, _, _, layout, lengths = model._tokens(x, mesh, None, model._image_features(x))
+    h = torch.randn(2, max(lengths), 5, requires_grad=True)
+    actual = model._to_grid(h, mesh, layout, lengths)
+    expected = torch.zeros_like(actual)
+    # Independent reference: paint each leaf's voxel block with its token.
+    for sample in range(2):
+        token = 0
+        for level in range(3):
+            block = mesh.block(level)
+            for cell in mesh.leaves(level)[sample].nonzero():
+                start = [int(c) * block for c in cell]
+                region = tuple(slice(s, s + block) for s in start)
+                expected[(sample, slice(None), *region)] = h[sample, token, :, None, None, None]
+                token += 1
+        assert token == lengths[sample]
+    assert torch.equal(actual, expected)
+    probe = torch.randn_like(actual)
+    actual_grad = torch.autograd.grad((actual * probe).sum(), h, retain_graph=True)[0]
+    expected_grad = torch.autograd.grad((expected * probe).sum(), h)[0]
+    assert torch.allclose(actual_grad, expected_grad, atol=2e-5, rtol=2e-5)
+    assert actual_grad[0, lengths[0]:].eq(0).all()
+
+
 def test_encoder_transfer_excludes_segmentation_heads(tmp_path):
     source, target = build(), build()
     path = tmp_path / "model.pt"
@@ -199,6 +351,17 @@ def test_cnn_features_are_cached_once_and_do_not_persist_between_windows():
     handle.remove()
     assert len(calls) == 3
     assert torch.equal(actual, expected)
+
+
+def test_compile_targets_static_components_and_preserves_checkpoint_keys(monkeypatch):
+    model = build()
+    before = set(model.state_dict())
+    calls = []
+    monkeypatch.setattr(torch.nn.Module, "compile", lambda self, **kw: calls.append((self, kw)))
+    model.compile(fullgraph=True)
+    assert model.supports_compile
+    assert calls == [(model.tokenizer, {"fullgraph": True}), (model.decoder, {"fullgraph": True})]
+    assert set(model.state_dict()) == before
 
 
 def test_uniform_and_adaptive_use_identical_fine_cnn_features():

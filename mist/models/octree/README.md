@@ -38,6 +38,49 @@ The dense CNN adds computation independent of the attention token count.
 Compare runtime and memory as well as tokens. MIST's static memory-estimation
 path includes the CNN once and the selected transformer passes.
 
+## Execution and compilation
+
+The known initial regular grid uses ordered dense features directly. Later
+passes extract all levels' leaf indices with one packed `nonzero` and transfer
+their sample counts together. Image, parent and position gathers reuse those
+indices, as does marking, including its existing ordering for tied scores.
+
+During inference, an integer lookup maps finest cells to their owning tokens,
+then gathers the feature grid once. Training retains differentiable indexed
+scatter and expansion. Both paths produce the original contiguous decoder
+input layout. Rotary angles are cast once per pass, and query/key rotations
+share one operation on their existing packed tensor view.
+
+Split, merge, balance and final leaf counters transfer together after the last
+pass. For the default three-level hierarchy, balancing needs only one update:
+only level 0 can violate the 2:1 rule, and splitting it creates level 1. Deeper
+hierarchies retain iterative balancing. Refinement rules, transformer pass
+counts, checkpoint tensors and the training objective are unchanged.
+
+With `training.compile=true`, MIST compiles only the CNN tokenizer and decoder.
+Mesh extraction, marking, balancing and variable-length transformer passes stay
+eager. Precision calibration uses this same compilation path. Configs with
+`compile=false` remain eager. Compilation has a startup cost and should be
+measured on the target GPU and precision.
+
+For inference, compilation is explicit: after loading the model onto its
+device and calling `eval()`, call `model.compile()` before the first forward.
+This compiles the same two components in place, preserving state-dict keys.
+Floating-point fusion can slightly change logits, so compare refinement maps
+and segmentation as well as runtime when validating a compiled checkpoint.
+
+The implementation-overhead comparison on an A100 with BF16 and final
+120-epoch LiTS fold-0 checkpoints used the same static compilation for both
+versions. Across 36 windows and three interleaved rounds, adaptive median
+latency fell from 23.35 to 20.51 ms/window at batch 1 and from 17.32 to
+14.64 ms/window at batch 4. Uniform batch-4 latency fell from 10.13 to
+9.77 ms/window. Logits and meshes matched exactly at batches 1–4; full-volume
+probabilities also matched for three held-out cases. Their adaptive total
+without TTA at batch 4 fell from 22.24 to 19.37 seconds; optimized uniform
+took 15.36 seconds. Full-volume timings have one pair per case and exclude
+native-space restoration. Fewer adaptive tokens still do not yield lower
+latency than uniform in this comparison.
+
 ## Configuration
 
 Both registered models accept the same tokenizer parameters:

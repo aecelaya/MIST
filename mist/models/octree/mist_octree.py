@@ -37,6 +37,7 @@ import random
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -49,6 +50,13 @@ from mist.models.octree.tokenizer import CNNTokenizer
 MODES = ("uniform", "adaptive")
 MARKING = ("topk", "dorfler")
 INDICATORS = ("cells", "decoder")
+
+
+class _TokenLayout(NamedTuple):
+    """Leaf indices and counts retained on both sides of the device boundary."""
+
+    entries: list[tuple[torch.Tensor, list[int]] | None]
+    counts: torch.Tensor
 
 
 def upsample(t: torch.Tensor, factor: int) -> torch.Tensor:
@@ -73,6 +81,11 @@ class OctreeMesh:
     def __init__(self, levels: torch.Tensor, n_levels: int):
         self.levels = levels
         self.n_levels = n_levels
+        # Only forward's known initial full grid supplies this hint. Any mesh
+        # mutation invalidates it; arbitrary externally constructed meshes do
+        # not use the regular-grid shortcut.
+        self._uniform_level: int | None = None
+        self._token_layout: int | _TokenLayout | None = None
 
     def block(self, level: int) -> int:
         """Edge of a level's cell, in finest cells."""
@@ -93,6 +106,8 @@ class OctreeMesh:
 
     def refine(self, marks: Sequence[torch.Tensor | None]) -> None:
         """Split the marked leaves; marks[l] is (B, grid of l) bool."""
+        self._uniform_level = None
+        self._token_layout = None
         add = torch.zeros_like(self.levels)
         for level, m in enumerate(marks[: self.n_levels - 1]):
             if m is not None:
@@ -101,6 +116,8 @@ class OctreeMesh:
 
     def coarsen(self, flags: Sequence[torch.Tensor | None]) -> None:
         """Merge each group of 8 sibling leaves that are all flagged into their parent."""
+        self._uniform_level = None
+        self._token_layout = None
         sub = torch.zeros_like(self.levels)
         for level in range(1, self.n_levels):
             f = flags[level]
@@ -116,7 +133,27 @@ class OctreeMesh:
 
         Returns the number of leaves split.
         """
-        split = 0
+        return int(self.balance_tensor())
+
+    def balance_tensor(self) -> torch.Tensor:
+        """The same balance update with its split counter kept on the device.
+
+        With at most three levels, only level-0 leaves can violate balance.
+        Splitting them creates level 1, never a new level 2, so one update is
+        sufficient. Deeper hierarchies retain the iterative balance algorithm.
+        """
+        self._uniform_level = None
+        self._token_layout = None
+        split = self.levels.new_zeros(())
+        if self.n_levels <= 2:
+            return split
+        if self.n_levels == 3:
+            neighbor_max = F.max_pool3d(self.levels.float()[:, None], 3, 1, 1)[:, 0]
+            need = neighbor_max - 1 > self.levels
+            block = self.block(0)
+            leaves = _pool(need.float()[:, None], block, "max")[:, 0] > 0
+            self.levels = self.levels + upsample(leaves.long(), block) * self.levels.eq(0)
+            return leaves.sum()
         while True:
             neighbor_max = F.max_pool3d(self.levels.float()[:, None], 3, 1, 1)[:, 0]
             need = neighbor_max - 1 > self.levels
@@ -130,7 +167,7 @@ class OctreeMesh:
                 if not m.any():
                     continue
                 leaf = _pool(m.float()[:, None], b, "max")[:, 0] > 0
-                split += int(leaf.sum())
+                split += leaf.sum()
                 add += upsample(leaf.long(), b) * at
             self.levels = self.levels + add
 
@@ -290,7 +327,19 @@ class OctreeTokenViT(MISTModel):
             self.parent_proj.requires_grad_(False)
             self.parent_gate.requires_grad_(False)
 
-    supports_compile = False  # Mesh extraction and marking have dynamic shapes.
+    supports_compile = True
+
+    def compile(self, *args, **kwargs) -> None:
+        """Compile the static CNN and decoder, keeping dynamic mesh passes eager.
+
+        MIST calls this in place when training.compile is enabled. Compiling
+        these modules fuses dense normalization and pointwise operations without
+        tracing nonzero, marking or the variable-length transformer sequences.
+        Module.compile keeps checkpoint keys unchanged. Inference callers can
+        explicitly use the same method after loading a model onto their device.
+        """
+        self.tokenizer.compile(*args, **kwargs)
+        self.decoder.compile(*args, **kwargs)
 
     def get_encoder_state_dict(self) -> OrderedDict:
         """Image/token encoders and parent conditioning, excluding class heads."""
@@ -382,27 +431,52 @@ class OctreeTokenViT(MISTModel):
     ):
         """Leaf tokens, voxel positions and a padding mask, ordered by level per sample."""
         b = x.shape[0]
+        if mesh._uniform_level is not None:
+            level = mesh._uniform_level
+            fmap = image_features[level]
+            assert fmap is not None and prev is None
+            length = math.prod(self.grids[level])
+            # Keep normalization's two-dimensional input identical to the
+            # indexed path, including under autocast.
+            features = fmap.flatten(2).transpose(1, 2).reshape(b * length, -1)
+            tokens = self._add_level(features, level).reshape(b, length, -1)
+            positions = getattr(self, f"centers_{level}")[None].expand(b, -1, -1).contiguous()
+            mesh._token_layout = level
+            return tokens, positions, None, level, [length] * b
         per_sample: list[list[torch.Tensor]] = [[] for _ in range(b)]
         per_sample_pos: list[list[torch.Tensor]] = [[] for _ in range(b)]
-        layout = []  # per level: (leaf mask (B, n_l), counts (B,)) or None
+        layout = []  # per level: (leaf indices (N, 2), host counts per sample) or None
+        leaves = [mesh.leaves(level).flatten(1) for level in range(self.n_levels)]
+        counts_tensor = torch.stack([leaf.sum(1) for leaf in leaves])
+        # One variable-length extraction and one count transfer for all levels,
+        # rather than separate nonzero/count synchronization at each level.
+        flat_indices = torch.cat([leaf.flatten() for leaf in leaves]).nonzero()[:, 0]
+        counts_by_level = counts_tensor.tolist()
+        parts = flat_indices.split([sum(counts) for counts in counts_by_level])
+        offset = 0
         for level in range(self.n_levels):
-            leaf = mesh.leaves(level).flatten(1)
-            counts = leaf.sum(1)
-            if not bool(counts.any()):
+            cells = leaves[level].shape[1]
+            local = parts[level] - offset
+            offset += b * cells
+            if not len(local):
                 layout.append(None)
                 continue
-            layout.append((leaf, counts))
+            indices = torch.stack((local // cells, local % cells), dim=1)
+            counts = counts_by_level[level]
+            layout.append((indices, counts))
             fmap = image_features[level]
             assert fmap is not None
-            feat = fmap.flatten(2).transpose(1, 2)[leaf]
+            feat = fmap.flatten(2).transpose(1, 2)[indices[:, 0], indices[:, 1]]
             feat = self._add_level(feat, level)
             if prev is not None:
-                parent = _pool(prev, self._block(level), "avg").flatten(2).transpose(1, 2)[leaf]
+                parent = _pool(prev, self._block(level), "avg").flatten(2).transpose(1, 2)
+                parent = parent[indices[:, 0], indices[:, 1]]
                 feat = feat + self._parent_features(parent, level)
             centers = getattr(self, f"centers_{level}")
-            for i, part in enumerate(feat.split(counts.tolist())):
+            positions = centers[indices[:, 1]].split(counts)
+            for i, part in enumerate(feat.split(counts)):
                 per_sample[i].append(part)
-                per_sample_pos[i].append(centers[leaf[i]])
+                per_sample_pos[i].append(positions[i])
         seqs = [torch.cat(s) for s in per_sample]
         lengths = [len(s) for s in seqs]
         tokens = nn.utils.rnn.pad_sequence(seqs, batch_first=True)
@@ -411,30 +485,62 @@ class OctreeTokenViT(MISTModel):
         if len(set(lengths)) > 1:
             t = torch.arange(tokens.shape[1], device=x.device)
             mask = t[None] < torch.tensor(lengths, device=x.device)[:, None]
-        return tokens, pos, mask, layout, lengths
+        packed_layout = _TokenLayout(layout, counts_tensor)
+        mesh._token_layout = packed_layout
+        return tokens, pos, mask, packed_layout, lengths
 
     def _to_grid(self, h: torch.Tensor, mesh: OctreeMesh, layout, lengths) -> torch.Tensor:
         """Leaf features (B, T, D) -> finest grid map (B, D, X, Y, Z), each leaf copied over its cells."""
         b, _, d = h.shape
+        if isinstance(layout, int):
+            dense = h.transpose(1, 2).reshape(b, d, *self.grids[layout])
+            return upsample(dense, self._block(layout)).contiguous()
+        if not self.training:
+            # Map every finest cell to the token owning it, then gather once.
+            # Integer lookups replace repeated channel-wide zero/scatter/expand
+            # operations. The final contiguous format matches the original
+            # decoder/parent-pooling input exactly.
+            owner = mesh.levels.new_zeros(mesh.levels.shape)
+            offsets = layout.counts.cumsum(0) - layout.counts
+            for level, entry in enumerate(layout.entries):
+                if entry is None:
+                    continue
+                indices, counts = entry
+                counts_gpu = layout.counts[level]
+                adjustment = offsets[level] - (counts_gpu.cumsum(0) - counts_gpu)
+                source = torch.arange(sum(counts), device=h.device) + adjustment[indices[:, 0]]
+                lookup = mesh.levels.new_zeros(b, math.prod(self.grids[level]))
+                lookup[indices[:, 0], indices[:, 1]] = source
+                expanded = upsample(lookup.reshape(b, *self.grids[level]), self._block(level))
+                owner = torch.where(mesh.levels == level, expanded, owner)
+            gathered = h.gather(1, owner.flatten(1)[..., None].expand(-1, -1, d))
+            return gathered.transpose(1, 2).reshape(b, d, *self.grids[-1]).contiguous()
         out = h.new_zeros(b, d, *self.grids[-1])
         offsets = [0] * b
-        for level, entry in enumerate(layout):
+        for level, entry in enumerate(layout.entries):
             if entry is None:
                 continue
-            leaf, counts = entry
+            indices, counts = entry
             source = torch.cat(
-                [h[i, offsets[i] : offsets[i] + int(c)] for i, c in enumerate(counts)]
+                [h[i, offsets[i] : offsets[i] + c] for i, c in enumerate(counts)]
             )
-            offsets = [o + int(c) for o, c in zip(offsets, counts, strict=True)]
-            dense = h.new_zeros(b, leaf.shape[1], d).masked_scatter(
-                leaf[..., None].expand(-1, -1, d), source
-            )
+            offsets = [o + c for o, c in zip(offsets, counts, strict=True)]
+            dense = h.new_zeros(b, math.prod(self.grids[level]), d)
+            dense[indices[:, 0], indices[:, 1]] = source
             dense = dense.transpose(1, 2).reshape(b, d, *self.grids[level])
-            out = out + upsample(dense, self._block(level)) * (mesh.levels == level)[:, None]
+            # Non-leaf cells are already zero. Each leaf occupies its entire
+            # block, so expansion cannot overlap another level's contribution.
+            out = out + upsample(dense, self._block(level))
         return out
 
     def _encode(self, tokens, pos, mask, refine: bool) -> torch.Tensor:
         rope = self.rope(pos)
+        dtype = tokens.dtype
+        if tokens.device.type in ("cpu", "cuda") and torch.is_autocast_enabled(tokens.device.type):
+            dtype = torch.get_autocast_dtype(tokens.device.type)
+        # Q/K projections use the autocast dtype. Cast these identical rotary
+        # values once per pass instead of once for Q and K in every block.
+        rope = tuple(component.to(dtype) for component in rope)
         attn_mask = None if mask is None else mask[:, None, None, :]
         if refine and self.blocks_refine is not None:
             blocks, norm = self.blocks_refine, self.norm_refine
@@ -479,8 +585,31 @@ class OctreeTokenViT(MISTModel):
         frac = self.refine_frac
         if self.training and self.marking == "topk" and self.train_frac_range is not None:
             frac = random.uniform(*self.train_frac_range)
+        cached_indices = None
+        layout = mesh._token_layout
+        if layout is not None:
+            cached_indices = []
+            for level in refinable:
+                empty = cand[level].new_empty(0, dtype=torch.long)
+                if isinstance(layout, int):
+                    indices = (
+                        torch.arange(cand[level].shape[1], device=mesh.levels.device)
+                        if level == layout else empty
+                    )
+                    cached_indices.append([indices] * mesh.levels.shape[0])
+                elif layout.entries[level] is None:
+                    cached_indices.append([empty] * mesh.levels.shape[0])
+                else:
+                    indices, counts = layout.entries[level]
+                    cached_indices.append(indices[:, 1].contiguous().split(counts))
         for i in range(mesh.levels.shape[0]):
-            idx = [c[i].nonzero()[:, 0] for c in cand]
+            # The mesh is unchanged since token extraction. Reuse the exact
+            # same ordered leaf coordinates, preserving top-k/Dörfler ties.
+            idx = (
+                [indices[i] for indices in cached_indices]
+                if cached_indices is not None
+                else [c[i].nonzero()[:, 0] for c in cand]
+            )
             s = torch.cat([scores[level].flatten(1)[i, idx[level]] for level in refinable])
             band = torch.cat([bands[level].flatten(1)[i, idx[level]] for level in refinable])
             n = len(s)
@@ -521,12 +650,16 @@ class OctreeTokenViT(MISTModel):
             torch.full((b, *self.grids[-1]), start, dtype=torch.long, device=x.device),
             self.n_levels,
         )
+        mesh._uniform_level = start
         max_passes = 1 if self.mode == "uniform" else self.n_levels
         cells = self.mode == "adaptive" and self.indicator == "cells"
 
         aux, prev, logits = [], None, None
         active = torch.ones(b, dtype=torch.bool, device=x.device)
-        stats = {"tokens": 0.0, "passes": 0, "split": 0, "merged": 0, "balance_splits": 0}
+        stats = {"tokens": 0.0, "passes": 0}
+        split_count = mesh.levels.new_zeros(())
+        merged_leaf_count = mesh.levels.new_zeros(())
+        balance_count = mesh.levels.new_zeros(())
         tokens_per_pass = []
         padded_tokens = 0
         attention_pairs = 0
@@ -565,7 +698,7 @@ class OctreeTokenViT(MISTModel):
             marks = self.mark(mesh, scores, bands)
             marks = [mark & active[:, None, None, None] for mark in marks]
             mesh.refine(marks)
-            stats["split"] += int(sum(m.sum() for m in marks)) / b
+            split_count += sum(m.sum() for m in marks)
             if self.merge_tol is not None:
                 flags = [None] + [
                     (scores[level] < self.merge_tol) & ~bands[level] & active[:, None, None, None]
@@ -573,8 +706,8 @@ class OctreeTokenViT(MISTModel):
                 ]
                 mid = mesh.count()
                 mesh.coarsen(flags)
-                stats["merged"] += int((mid - mesh.count()).sum()) / 7 / b
-            stats["balance_splits"] += mesh.balance() / b
+                merged_leaf_count += (mid - mesh.count()).sum()
+            balance_count += mesh.balance_tensor()
             active = active & (last_levels != mesh.levels).flatten(1).any(1)
             unchanged = not bool(active.any())
             self._tick("mesh", x.device)
@@ -590,10 +723,12 @@ class OctreeTokenViT(MISTModel):
         self._tick("decoder", x.device)
 
         self.last_levels = last_levels
-        leaves = [
-            self.last_levels.eq(level).sum().item() / self._block(level) ** 3 / b
-            for level in range(self.n_levels)
-        ]
+        counts = torch.stack(
+            [split_count, merged_leaf_count, balance_count]
+            + [self.last_levels.eq(level).sum() for level in range(self.n_levels)]
+        ).tolist()
+        stats.update(split=counts[0] / b, merged=counts[1] / 7 / b, balance_splits=counts[2] / b)
+        leaves = [counts[level + 3] / self._block(level) ** 3 / b for level in range(self.n_levels)]
         self.last_stats = {
             **stats,
             "leaves": sum(leaves),

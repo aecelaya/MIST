@@ -68,9 +68,15 @@ class TransformerBlock(nn.Module):
     ) -> torch.Tensor:
         b, t, d = x.shape
         qkv = self.qkv(self.norm1(x)).reshape(b, t, 3, self.heads, d // self.heads)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4)
+        qkv = qkv.permute(2, 0, 3, 1, 4)
         if rope is not None:
-            q, k = apply_rotary(q, *rope), apply_rotary(k, *rope)
+            # Q and K share the same positions. Applying the identical element-
+            # wise rotation to their existing packed view batches kernel launches
+            # without changing arithmetic or allocating an input stack.
+            q, k = apply_rotary(qkv[:2], *rope).unbind(0)
+        else:
+            q, k = qkv[:2].unbind(0)
+        v = qkv[2]
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         x = x + self.proj(attn.transpose(1, 2).reshape(b, t, d))
         return x + self.mlp(self.norm2(x))

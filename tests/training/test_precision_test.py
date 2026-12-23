@@ -279,6 +279,25 @@ def test_measure_steps_compiles_only_if_asked(monkeypatch, compiled):
     assert len(compiles) == (1 if compiled else 0)
 
 
+def test_octree_precision_calibration_compiles_static_components(monkeypatch):
+    compiles = []
+    monkeypatch.setattr(pt.torch.nn.Module, "compile", lambda self: compiles.append(self))
+    monkeypatch.setattr(constants, "SPEED_TEST_WARMUP_STEPS", 1, raising=False)
+    monkeypatch.setattr(constants, "SPEED_TEST_STEPS", 1, raising=False)
+    kwargs = {
+        **MODEL_KWARGS, "patch_size": [32] * 3, "dim": 48,
+        "heads": 4, "depth": 1, "tokenizer_width": 4, "train_frac_range": None,
+    }
+    old_threads = pt.torch.get_num_threads()
+    pt.torch.set_num_threads(2)
+    try:
+        measured = pt.measure_steps("octree-adaptive", kwargs, 1, False, True)
+    finally:
+        pt.torch.set_num_threads(old_threads)
+    assert measured.seconds_per_step > 0
+    assert [type(module).__name__ for module in compiles] == ["CNNTokenizer", "Decoder"]
+
+
 def test_run_measurement_passes_compiled_to_the_child(monkeypatch):
     """The child process receives the compile setting."""
     seen = []
