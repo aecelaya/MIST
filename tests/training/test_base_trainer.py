@@ -510,7 +510,7 @@ def test_setup_folds_with_dtms_and_valsplit(tmp_pipeline, mist_args, monkeypatch
     """Test setup_folds with DTM data and validation split."""
     results, _ = tmp_pipeline
     cfg = json.loads((Path(results) / "config.json").read_text())
-    cfg["training"]["loss"]["name"] = "gsl"
+    cfg["training"]["loss"]["name"] = "dwce"
     cfg["training"]["val_percent"] = 0.5
     (Path(results) / "config.json").write_text(json.dumps(cfg))
 
@@ -528,7 +528,7 @@ def test_setup_folds_reads_paths_from_a_zarr_store(tmp_pipeline, mist_args, monk
 
     results, _ = tmp_pipeline
     cfg = json.loads((Path(results) / "config.json").read_text())
-    cfg["training"]["loss"]["name"] = "gsl"
+    cfg["training"]["loss"]["name"] = "dwce"
     (Path(results) / "config.json").write_text(json.dumps(cfg))
 
     store = str(Path(results).parent / "store.zarr")

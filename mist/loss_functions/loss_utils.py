@@ -5,6 +5,19 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def log1mexp(x: torch.Tensor) -> torch.Tensor:
+    """Numerically stable log(1 - exp(x)) for x <= 0.
+
+    Gives log(1 - p) from log(p) without cancellation when p is near 0 or 1.
+    """
+    x = x.clamp(max=-1e-7)
+    return torch.where(
+        x > -0.6931471805599453,  # -log(2)
+        torch.log(-torch.expm1(x)),
+        torch.log1p(-torch.exp(x)),
+    )
+
+
 def get_one_hot(y_true: torch.Tensor, n_classes: int) -> torch.Tensor:
     """Converts a 3D label tensor to one-hot encoding.
 

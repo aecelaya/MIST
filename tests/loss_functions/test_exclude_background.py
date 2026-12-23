@@ -16,8 +16,8 @@ from mist.loss_functions.losses.dice import DiceLoss
 
 # Losses that need the voxel spacing, which MIST sets from the config.
 SPACING_KWARGS = {"sddl_spacing_xyz": (1.0, 1.0, 1.0)}
-ALL_LOSSES = ["dice", "dice_ce", "bl", "hdos", "gsl", "cldice", "volumetric_sddl", "vessel_sddl"]
-COMPOSITE_LOSSES = ["bl", "hdos", "gsl", "cldice", "volumetric_sddl", "vessel_sddl"]
+ALL_LOSSES = ["dice", "dice_ce", "bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
+COMPOSITE_LOSSES = ["bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
 
 
 @pytest.fixture(name="inputs")

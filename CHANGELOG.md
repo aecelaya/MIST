@@ -5,6 +5,16 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## Unreleased
 
+### Experimental DWCE branch
+
+- **Distance-weighted cross entropy (`dwce`).** Weights each voxel's cross
+  entropy by its distance to the ground-truth boundary (`|dtm| ** power`,
+  default `power` 1), normalized per sample and class. It uses the same DTMs
+  as `gsl`. Unlike `gsl`, whose gradient vanished for voxels the network got
+  confidently wrong, it keeps a strong gradient on distant false positives. See
+  [Distance-weighted cross entropy](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#distance-weighted-cross-entropy).
+- GSL is replaced by DWCE; configurations naming GSL report a migration error.
+
 ## 3.1.1 — 2026-12-21
 
 Foreground-only Dice defaults, validated loss parameters, and physical-spacing DTMs.

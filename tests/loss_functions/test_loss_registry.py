@@ -115,6 +115,4 @@ def test_real_losses_accept_their_documented_params():
     loss_registry.check_loss_params(
         "vessel_sddl", loss_registry.get_loss("vessel_sddl"), {"cldice_alpha": 0.3, "iterations": 5}
     )
-    loss_registry.check_loss_params(
-        "gsl", loss_registry.get_loss("gsl"), {"exclude_background": True}
-    )
+    loss_registry.check_loss_params("dwce", loss_registry.get_loss("dwce"), {"power": 2.0})
