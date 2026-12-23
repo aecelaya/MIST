@@ -184,7 +184,7 @@ def add_preprocess_args(parser: ArgParser) -> None:
             "Compute per-class Distance Transform Maps (DTMs) from ground "
             "truth masks. DTMs encode each voxel's signed distance to the "
             "nearest label boundary and are required by certain loss "
-            "functions (bl, hdos, dwce)."
+            "functions (bl, hdos, gsl)."
         ),
     )
     parser.boolean_flag(

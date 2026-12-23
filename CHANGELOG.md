@@ -7,24 +7,12 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## 3.1.1 — 2026-12-21
 
-Loss function and DTM changes. These change loss values, so training runs
-before and after them don't compare directly.
-
-### Removed
-
-- **Generalized surface loss (`gsl`).** Replaced by `dwce`, below. A config or
-  `--loss` that names `gsl` now fails with a message pointing to `dwce`.
+Foreground-only Dice defaults, validated loss parameters, and physical-spacing DTMs.
 
 ### Added
 
-- **Distance-weighted cross entropy (`dwce`).** Weights each voxel's cross
-  entropy by its distance to the ground-truth boundary (`|dtm| ** power`,
-  default `power` 1), normalized per sample and class. It uses the same DTMs
-  as `gsl`. Unlike `gsl`, whose gradient vanished for voxels the network got
-  confidently wrong, it keeps a strong gradient on distant false positives. See
-  [Distance-weighted cross entropy](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#distance-weighted-cross-entropy).
 - **`training.loss.params`.** Passes keyword arguments to the loss, such as
-  `{"tau_mm": 2.0}` for the SDDL losses or `{"power": 2}` for `dwce`. MIST
+  `{"tau_mm": 2.0}` for the SDDL losses. MIST
   checks the names when training starts and stops on one the loss doesn't
   accept. `--loss` with a different loss clears them. Configs without the key
   train as before. See
@@ -38,15 +26,6 @@ before and after them don't compare directly.
   background in the Dice term. Cross entropy still includes background. Existing
   configs that omit the parameter retain background inclusion, including on
   resumed runs. Other loss constructor defaults are unchanged.
-- **New surface term for `volumetric_sddl` and `vessel_sddl`.** It now takes
-  Dice inside a tolerance band of `tau_mm` around the ground-truth surface and
-  mean cross entropy beyond it, instead of the Dice of dilated soft boundaries
-  of the prediction. The old term pushed 5–10% of its gradient the wrong way
-  and lost its gradient on confident errors; the new one does neither, also
-  penalizes false positives in absent classes, and runs about 20% faster in
-  small CPU tests. The band is an ellipsoid in millimetres. `boundary_ksize`
-  is gone; `far_weight` (default 1) weights the term beyond the band. See
-  [Loss functions](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-functions).
 - **Decaying alpha schedules end at 0.3.** `linear` and `cosine` now default to
   `end_val: 0.3` instead of 0, so Dice + CE keeps some weight in composite
   losses to the end of training. Driving it to 0 under-segmented small

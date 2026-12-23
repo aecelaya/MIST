@@ -9,14 +9,6 @@ from mist.loss_functions.base import SegmentationLoss
 
 LOSS_REGISTRY: dict[str, Callable[..., SegmentationLoss]] = {}
 
-# Losses that were removed, with the message shown when a config names one.
-REMOVED_LOSSES: dict[str, str] = {
-    "gsl": (
-        "The generalized surface loss (gsl) was removed; use 'dwce' "
-        "(distance-weighted cross-entropy) instead. It uses the same DTMs."
-    ),
-}
-
 
 def register_loss(name: str):
     """Decorator to register a loss function class.
@@ -24,7 +16,7 @@ def register_loss(name: str):
     Automatically normalizes the name to lowercase to avoid config case errors.
 
     Args:
-        name: String identifier for the loss (i.e., "dice", "dwce").
+        name: String identifier for the loss (i.e., "dice", "gsl").
 
     Usage:
         @register_loss("dice")
@@ -58,8 +50,6 @@ def get_loss(name: str) -> Callable[..., SegmentationLoss]:
     """
     normalized_name = name.lower()
 
-    if normalized_name in REMOVED_LOSSES:
-        raise ValueError(REMOVED_LOSSES[normalized_name])
     if normalized_name not in LOSS_REGISTRY:
         raise ValueError(f"Loss '{name}' is not registered. Available: {list_registered_losses()}")
     return LOSS_REGISTRY[normalized_name]
