@@ -5,6 +5,18 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## Unreleased
 
+### Experimental reformulated SDDL branch
+
+- **New surface term for `volumetric_sddl` and `vessel_sddl`.** It now takes
+  Dice inside a tolerance band of `tau_mm` around the ground-truth surface and
+  mean cross entropy beyond it, instead of the Dice of dilated soft boundaries
+  of the prediction. The old term pushed 5–10% of its gradient the wrong way
+  and lost its gradient on confident errors; the new one does neither, also
+  penalizes false positives in absent classes, and runs about 20% faster in
+  small CPU tests. The band is an ellipsoid in millimetres. `boundary_ksize`
+  is gone; `far_weight` (default 1) weights the term beyond the band. See
+  [Loss functions](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-functions).
+
 ## 3.1.1 — 2026-12-21
 
 Foreground-only Dice defaults, validated loss parameters, and physical-spacing DTMs.

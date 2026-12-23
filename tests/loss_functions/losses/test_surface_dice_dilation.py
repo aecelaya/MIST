@@ -1,18 +1,16 @@
-"""Tests for Surface Dice Dilation losses: SurfaceDilationLogic, VolumetricSDDL, VesselSDDL."""
+"""Tests for the SDDL losses: SurfaceBandLogic, VolumetricSDDL, VesselSDDL."""
 
-import math
 import warnings
 from unittest import mock
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from mist.loss_functions.loss_registry import get_loss
 from mist.loss_functions.losses.cl_dice import CLDice
 from mist.loss_functions.losses.dice_cross_entropy import DiceCELoss
 from mist.loss_functions.losses.surface_dice_dilation import (
-    SurfaceDilationLogic,
+    SurfaceBandLogic,
     VesselSDDL,
     VolumetricSDDL,
 )
@@ -30,237 +28,218 @@ def _make_mock_data(
     batch_size: int = 2,
     size: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Random raw inputs: label ints (B, 1, H, W, D) and logits (B, C, H, W, D)."""
+    """Random raw inputs: label ints (B, 1, X, Y, Z) and logits (B, C, X, Y, Z)."""
     y_true = torch.randint(0, n_classes, size=(batch_size, 1, size, size, size))
     y_pred = torch.randn((batch_size, n_classes, size, size, size))
     return y_true, y_pred
 
 
-def _make_preprocessed_data(
-    n_classes: int = 3,
-    batch_size: int = 2,
-    size: int = 8,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Preprocessed inputs: one-hot (B, C, H, W, D) and softmax (B, C, H, W, D).
-
-    SurfaceDilationLogic.forward receives already-preprocessed tensors from
-    the parent loss, so tests that call it directly need this form.
-    """
-    y_true, y_pred = _make_mock_data(n_classes=n_classes, batch_size=batch_size, size=size)
-    y_true_oh = (
-        F.one_hot(y_true.squeeze(1).long(), num_classes=n_classes).permute(0, 4, 1, 2, 3).float()
-    )
-    y_pred_prob = F.softmax(y_pred, dim=1)
-    return y_true_oh, y_pred_prob
-
-
-def _make_logic(spacing=ISOTROPIC, tau_mm="auto") -> SurfaceDilationLogic:
-    return SurfaceDilationLogic(
+def _make_logic(spacing=ISOTROPIC, tau_mm="auto", far_weight=1.0) -> SurfaceBandLogic:
+    return SurfaceBandLogic(
         spacing_xyz=spacing,
         tau_mm=tau_mm,
         tau_safety_factor=1.25,
-        boundary_ksize=3,
+        far_weight=far_weight,
         eps=1e-6,
     )
 
 
+def _sphere(center, radius, size=16) -> torch.Tensor:
+    grid = torch.stack(torch.meshgrid(*[torch.arange(size)] * 3, indexing="ij"), 0).float()
+    c = torch.tensor(center, dtype=torch.float32).view(3, 1, 1, 1)
+    return (((grid - c) ** 2).sum(0) <= radius**2).float()
+
+
+def _logits_from_mask(mask: torch.Tensor, conf: float = 4.0) -> torch.Tensor:
+    """Two-class logits (1, 2, X, Y, Z) whose argmax is ``mask``."""
+    fg = (2 * mask - 1) * conf
+    return torch.stack([torch.zeros_like(fg), fg], 0)[None]
+
+
+def _fg_margin_grad(loss_fn, y_true, logits) -> torch.Tensor:
+    """d loss / d (fg logit - bg logit) for a two-class problem."""
+    x = logits.clone().requires_grad_(True)
+    (g,) = torch.autograd.grad(loss_fn(y_true, x), x)
+    return g[0, 1] - g[0, 0]
+
+
 # ---------------------------------------------------------------------------
-# SurfaceDilationLogic — init / auto-tau / kernel sizes
+# SurfaceBandLogic: construction
 # ---------------------------------------------------------------------------
 
 
-class TestSurfaceDilationLogicInit:
-    """Tests for SurfaceDilationLogic.__init__."""
+class TestSurfaceBandLogicInit:
+    """Tolerance resolution and argument checks."""
 
     def test_auto_tau_equals_max_spacing_times_safety_factor(self):
-        logic = _make_logic(spacing=ANISOTROPIC, tau_mm="auto")
-        assert logic.tau_mm == pytest.approx(3.0 * 1.25)
+        assert _make_logic(ANISOTROPIC).tau_mm == pytest.approx(3.0 * 1.25)
 
     def test_auto_tau_case_insensitive(self):
-        logic = SurfaceDilationLogic(
-            spacing_xyz=ISOTROPIC,
-            tau_mm="AUTO",
-            tau_safety_factor=1.0,
-            boundary_ksize=3,
-            eps=1e-6,
-        )
-        assert logic.tau_mm == pytest.approx(1.0 * 1.0)
+        assert _make_logic(ISOTROPIC, tau_mm="AUTO").tau_mm == pytest.approx(1.25)
 
-    def test_explicit_tau_stored_correctly(self):
-        logic = _make_logic(spacing=ISOTROPIC, tau_mm=2.0)
-        assert logic.tau_mm == 2.0
+    def test_explicit_tau_stored(self):
+        assert _make_logic(ISOTROPIC, tau_mm=2.0).tau_mm == 2.0
 
     def test_explicit_tau_below_max_spacing_warns(self):
-        """tau_mm < max(spacing) should emit a UserWarning."""
         with pytest.warns(UserWarning, match="tau_mm"):
-            _make_logic(spacing=ANISOTROPIC, tau_mm=0.5)  # max spacing = 3.0
+            _make_logic(ANISOTROPIC, tau_mm=1.5)
 
-    def test_explicit_tau_at_or_above_max_spacing_no_warning(self):
-        """tau_mm >= max(spacing) must not warn."""
+    def test_explicit_tau_at_or_above_max_spacing_does_not_warn(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            _make_logic(spacing=ANISOTROPIC, tau_mm=3.0)  # exactly at max, no warn
+            _make_logic(ANISOTROPIC, tau_mm=3.0)
 
     def test_invalid_spacing_length_raises(self):
         with pytest.raises(ValueError, match="3-tuple"):
-            SurfaceDilationLogic(
-                spacing_xyz=(1.0, 1.0),  # 2D, not 3D
-                tau_mm="auto",
-                tau_safety_factor=1.25,
-                boundary_ksize=3,
-                eps=1e-6,
-            )
+            _make_logic((1.0, 1.0))
 
+    def test_non_positive_spacing_raises(self):
+        with pytest.raises(ValueError, match="positive"):
+            _make_logic((1.0, 0.0, 1.0))
 
-class TestSurfaceDilationLogicKernelSizes:
-    """Tests for _get_kernel_sizes."""
+    def test_negative_far_weight_raises(self):
+        with pytest.raises(ValueError, match="far_weight"):
+            _make_logic(far_weight=-0.1)
 
-    def test_isotropic_spacing_produces_equal_kernels(self):
-        logic = _make_logic(spacing=ISOTROPIC, tau_mm=2.0)
-        kx, ky, kz = logic.kxkykz
-        assert kx == ky == kz
+    def test_non_positive_tau_raises(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(ValueError, match="tau_mm must be positive"):
+                _make_logic(tau_mm=0.0)
 
-    def test_all_kernels_are_odd(self):
-        """Kernels must always be odd (2*radius + 1)."""
-        logic = _make_logic(spacing=(1.0, 2.0, 3.0), tau_mm=3.0)
-        for k in logic.kxkykz:
-            assert k % 2 == 1
-
-    def test_coarser_axis_gets_smaller_kernel(self):
-        """Larger voxel spacing → fewer voxels per mm → smaller kernel."""
-        with pytest.warns(UserWarning, match="tau_mm"):
-            logic = _make_logic(spacing=(1.0, 1.0, 4.0), tau_mm=2.0)
-        kx, ky, kz = logic.kxkykz
-        assert kz < kx  # z-axis is coarser (4 mm/vox vs 1 mm/vox)
-
-    def test_kernel_value_matches_formula(self):
-        """kx = 2 * ceil(tau / sx) + 1."""
-        tau, sx = 2.0, 1.0
-        logic = _make_logic(spacing=(sx, sx, sx), tau_mm=tau)
-        expected = 2 * math.ceil(tau / sx) + 1
-        assert logic.kxkykz[0] == expected
-
-    def test_minimum_kernel_size_is_one(self):
-        """Very small tau relative to spacing clamps radius to 0 → kernel = 1."""
-        with pytest.warns(UserWarning, match="tau_mm"):
-            logic = _make_logic(spacing=(100.0, 100.0, 100.0), tau_mm=1.0)
-        for k in logic.kxkykz:
-            assert k >= 1
+    def test_kernel_is_not_saved_in_state_dict(self):
+        assert "band_kernel" not in _make_logic().state_dict()
 
 
 # ---------------------------------------------------------------------------
-# SurfaceDilationLogic — forward
+# SurfaceBandLogic: tolerance band
 # ---------------------------------------------------------------------------
 
 
-class TestSurfaceDilationLogicForward:
-    """Tests for SurfaceDilationLogic.forward."""
+class TestToleranceBand:
+    """The band is an ellipsoidal dilation, in mm, of the target surface."""
 
-    @pytest.fixture
-    def logic(self):
-        return _make_logic(spacing=ISOTROPIC)
+    def test_isotropic_kernel_is_a_ball(self):
+        """tau 1.25 at 1 mm keeps the centre and its 6 face neighbours only."""
+        kernel = _make_logic(ISOTROPIC).band_kernel
+        assert kernel.shape == (1, 1, 3, 3, 3)
+        assert kernel.sum() == 7
 
-    def test_returns_scalar(self, logic):
-        y_true_oh, y_pred_prob = _make_preprocessed_data()
-        out = logic(y_true_oh, y_pred_prob, exclude_background=False)
-        assert isinstance(out, torch.Tensor)
-        assert out.ndim == 0
+    def test_kernel_excludes_box_corners(self):
+        kernel = _make_logic(ISOTROPIC, tau_mm=3.0).band_kernel[0, 0]
+        assert kernel.shape == (7, 7, 7)
+        assert kernel[3, 3, 3] == 1 and kernel[6, 3, 3] == 1
+        assert kernel[6, 6, 6] == 0
 
-    def test_loss_in_valid_range(self, logic):
-        """Surface Dice loss = 1 - Dice, so it should be in [0, 1]."""
-        y_true_oh, y_pred_prob = _make_preprocessed_data()
-        out = logic(y_true_oh, y_pred_prob, exclude_background=False)
-        assert 0.0 <= out.item() <= 1.0 + 1e-5
+    def test_anisotropic_kernel_radius_follows_spacing(self):
+        """At (1, 1, 3) mm and tau 2 mm the ball has no extent along z."""
+        with pytest.warns(UserWarning, match="no extent along the coarse axis"):
+            kernel = _make_logic(ANISOTROPIC, tau_mm=2.0).band_kernel
+        assert kernel.shape == (1, 1, 5, 5, 1)
+        assert kernel.sum() == 13  # offsets with i^2 + j^2 <= 4
 
-    def test_no_nan(self, logic):
-        y_true_oh, y_pred_prob = _make_preprocessed_data()
-        out = logic(y_true_oh, y_pred_prob, exclude_background=False)
-        assert torch.isfinite(out)
+    @pytest.mark.parametrize(
+        ("axis", "expected"),
+        [(2, range(4, 12)), (4, range(6, 10))],  # x: 3 voxels each way; z: 1
+    )
+    def test_band_extent_in_mm_per_axis(self, axis, expected):
+        """A flat interface between index 7 and 8 gets a band tau mm wide.
 
-    def test_exclude_background_false_and_true_are_equivalent(self, logic):
-        """Both code paths (strip inside vs. strip before) must agree."""
-        y_true_oh, y_pred_prob = _make_preprocessed_data(n_classes=3)
+        Spacing (1, 1, 3) with tau 3.75 mm reaches 3 voxels along x and 1
+        along z, beyond the two surface voxels.
+        """
+        y = torch.zeros(1, 1, 16, 16, 16)
+        y.narrow(axis, 0, 8).fill_(1.0)
+        band = _make_logic(ANISOTROPIC).tolerance_band(y)
+        line = band[0, 0].movedim(axis - 2, 0)[:, 8, 8]
+        assert line.nonzero().flatten().tolist() == list(expected)
 
-        # Path A: pass all channels, let the logic strip channel 0.
-        out_a = logic(y_true_oh, y_pred_prob, exclude_background=False)
+    def test_patch_edges_are_not_surfaces(self):
+        y = torch.ones(1, 1, 8, 8, 8)
+        assert _make_logic().tolerance_band(y).sum() == 0
 
-        # Path B: pre-strip channel 0 and tell logic it was already done.
-        out_b = logic(y_true_oh[:, 1:], y_pred_prob[:, 1:], exclude_background=True)
 
-        assert torch.isclose(out_a, out_b, atol=1e-5)
+# ---------------------------------------------------------------------------
+# SurfaceBandLogic: loss values and gradients
+# ---------------------------------------------------------------------------
 
-    def test_perfect_prediction_gives_zero_loss(self, logic):
-        """Identical prediction and ground truth → surface Dice = 1 → loss = 0."""
-        # Build a foreground blob: 8×8×8 cube of 1s inside a 16³ volume.
-        b, s = 1, 16
-        y_true_oh = torch.zeros(b, 2, s, s, s)
-        y_true_oh[:, 0] = 1.0  # background everywhere
-        y_true_oh[:, 1, 4:12, 4:12, 4:12] = 1.0  # foreground blob
-        y_true_oh[:, 0, 4:12, 4:12, 4:12] = 0.0  # clear bg inside blob
 
-        # Perfect prediction: probabilities match ground truth exactly.
-        y_pred_prob = y_true_oh.clone()
+class TestSurfaceBandLogicForward:
+    """Loss values, masking and gradient behaviour."""
 
-        # Pass only the foreground channel (exclude_background=True path).
-        loss = logic(y_true_oh[:, 1:], y_pred_prob[:, 1:], exclude_background=True)
-        assert torch.isclose(loss, torch.tensor(0.0), atol=1e-5)
+    def test_returns_finite_non_negative_scalar(self):
+        y_true, y_pred = _make_mock_data()
+        loss = _make_logic()(y_true, y_pred)
+        assert loss.ndim == 0 and torch.isfinite(loss) and loss >= 0
 
-    def test_empty_target_class_is_excluded_from_mean(self, logic):
-        """A class absent from the target must not add a constant loss of 1."""
-        y_true_oh, y_pred_prob = _make_preprocessed_data(n_classes=3, batch_size=1, size=12)
-        # Make class 2 absent from the target (relabel it as background).
-        y_true_oh[:, 0] += y_true_oh[:, 2]
-        y_true_oh[:, 2] = 0.0
+    def test_confident_perfect_prediction_gives_near_zero_loss(self):
+        mask = _sphere((8, 8, 8), 4)
+        loss = _make_logic()(mask[None, None], _logits_from_mask(mask, conf=12.0))
+        assert loss < 1e-3
 
-        loss_all = logic(y_true_oh, y_pred_prob, exclude_background=False)
-        # Same loss as scoring class 1 alone.
-        loss_c1 = logic(y_true_oh[:, 1:2], y_pred_prob[:, 1:2], exclude_background=True)
-        assert torch.isclose(loss_all, loss_c1, atol=1e-6)
+    def test_no_gradient_points_the_wrong_way(self):
+        """Every misclassified voxel is pushed toward its target class."""
+        target = _sphere((8, 8, 8), 4)
+        pred = _sphere((10, 8, 8), 4)
+        g = _fg_margin_grad(_make_logic(), target[None, None], _logits_from_mask(pred))
+        missed, extra = target.bool() & ~pred.bool(), pred.bool() & ~target.bool()
+        assert (g[missed] <= 0).all()  # descent raises the fg margin
+        assert (g[extra] >= 0).all()  # descent lowers it
+        assert (g[missed] < 0).any() and (g[extra] > 0).any()
 
-    def test_all_empty_targets_give_zero_loss_with_graph(self, logic):
-        """No foreground anywhere: loss is 0 and still backpropagates (no error)."""
-        y_true_oh = torch.zeros(2, 2, 8, 8, 8)
-        logits = torch.randn(2, 2, 8, 8, 8, requires_grad=True)
-        loss = logic(y_true_oh, F.softmax(logits, dim=1), exclude_background=False)
-        assert torch.isclose(loss, torch.tensor(0.0))
+    def test_gradient_does_not_vanish_for_confident_far_errors(self):
+        """A confidently wrong voxel far from the target keeps its gradient."""
+        target = _sphere((8, 8, 8), 3)
+        grads = []
+        for logit in (4.6, 6.9):  # p ~ 0.99 and ~ 0.999
+            x = _logits_from_mask(target, conf=8.0)
+            x[0, 1, 0, 0, 0] = logit
+            grads.append(_fg_margin_grad(_make_logic(), target[None, None], x)[0, 0, 0])
+        assert grads[0] > 0 and grads[1] > 0
+        assert grads[1] / grads[0] > 0.9
+
+    def test_false_positives_in_an_absent_class_are_penalized(self):
+        y_true = torch.zeros(1, 1, 8, 8, 8)
+        x = torch.zeros(1, 2, 8, 8, 8)
+        x[0, 1] = -8.0
+        clean = _make_logic()(y_true, x)
+        x[0, 1, 2:4, 2:4, 2:4] = 4.0
+        assert _make_logic()(y_true, x) > clean + 1e-3
+
+    def test_pairs_without_a_target_surface_are_left_out_of_band_dice(self):
+        """With far_weight 0, an absent class adds nothing to the mean."""
+        logic = _make_logic(far_weight=0.0)
+        mask = _sphere((8, 8, 8), 4)
+        y_true = torch.stack([mask, torch.zeros_like(mask)])[:, None]
+        x = torch.cat([_logits_from_mask(_sphere((9, 8, 8), 4))] * 2)
+        assert torch.isclose(logic(y_true, x), logic(y_true[:1], x[:1]))
+
+    def test_all_empty_targets_give_zero_band_loss_with_graph(self):
+        x = torch.randn(2, 2, 8, 8, 8, requires_grad=True)
+        loss = _make_logic(far_weight=0.0)(torch.zeros(2, 1, 8, 8, 8), x)
+        assert loss.item() == 0.0
         loss.backward()
-        assert logits.grad is not None
-        assert torch.all(logits.grad == 0)
 
-    def test_empty_pairs_excluded_per_sample(self, logic):
-        """Masking is per (sample, class): a class present in one sample still counts there."""
-        y_true_oh, y_pred_prob = _make_preprocessed_data(n_classes=2, batch_size=2, size=12)
-        # Sample 1 has no foreground.
-        y_true_oh[1, 0] = 1.0
-        y_true_oh[1, 1] = 0.0
+    def test_far_weight_scales_the_far_term_linearly(self):
+        y_true, y_pred = _make_mock_data(size=12)
+        l0, l1, l2 = (_make_logic(far_weight=w)(y_true, y_pred) for w in (0.0, 1.0, 2.0))
+        assert torch.isclose(l2 - l0, 2 * (l1 - l0), atol=1e-6)
 
-        loss_batch = logic(y_true_oh, y_pred_prob, exclude_background=False)
-        loss_s0 = logic(y_true_oh[:1], y_pred_prob[:1], exclude_background=False)
-        assert torch.isclose(loss_batch, loss_s0, atol=1e-6)
-
-    def test_anisotropic_dilation_matches_xyz_tensor_axes(self):
-        """Dilation along tensor dims (2, 3, 4) matches spacing_xyz = (sx, sy, sz)."""
-        # MIST tensors are (B, C, X, Y, Z), matching target_spacing = (sx, sy, sz).
-        # With spacing (4, 1, 1) and tau=4 mm: kx=3 (radius 1), ky=9 (radius 4), kz=9.
-        logic = _make_logic(spacing=(4.0, 1.0, 1.0), tau_mm=4.0)
-        assert logic.kxkykz == (3, 9, 9)
-
-        impulse = torch.zeros(1, 1, 21, 21, 21)
-        impulse[0, 0, 10, 10, 10] = 1.0
-        dilated = logic._soft_dilation_xyz(impulse)[0, 0]
-
-        assert int(dilated[:, 10, 10].sum().item()) == 3
-        assert int(dilated[10, :, 10].sum().item()) == 9
-        assert int(dilated[10, 10, :].sum().item()) == 9
+    def test_runs_under_autocast(self):
+        y_true, y_pred = _make_mock_data()
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            loss = _make_logic(ANISOTROPIC)(y_true, y_pred)
+        assert loss.dtype == torch.float32 and torch.isfinite(loss)
 
 
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # VolumetricSDDL
 # ---------------------------------------------------------------------------
 
 
 class TestVolumetricSDDL:
-    """Tests for VolumetricSDDL (Dice+CE + Surface Dice Dilation)."""
+    """Tests for VolumetricSDDL (Dice+CE + surface term)."""
 
     def test_forward_returns_scalar(self):
         loss_fn = VolumetricSDDL(sddl_spacing_xyz=ISOTROPIC)
@@ -351,7 +330,7 @@ class TestVolumetricSDDL:
 
 
 class TestVesselSDDL:
-    """Tests for VesselSDDL (CLDice + Surface Dice Dilation)."""
+    """Tests for VesselSDDL (CLDice + surface term)."""
 
     def test_forward_returns_scalar(self):
         loss_fn = VesselSDDL(sddl_spacing_xyz=ISOTROPIC, iterations=2)
@@ -392,8 +371,7 @@ class TestVesselSDDL:
         y_true, y_pred = _make_mock_data()
 
         cl = CLDice(iterations=2)(y_true, y_pred, alpha=0.25)
-        y_true_oh, y_pred_prob = loss_fn.preprocess(y_true, y_pred)
-        surf = loss_fn.surface_logic(y_true_oh, y_pred_prob, loss_fn.exclude_background)
+        surf = loss_fn.surface_logic(y_true, y_pred)
         expected = alpha * cl + (1.0 - alpha) * surf
 
         assert torch.isclose(loss_fn(y_true, y_pred, alpha=alpha), expected, atol=1e-5)
@@ -442,21 +420,3 @@ class TestVesselSDDL:
         """surface_logic must be an nn.Module so its parameters are tracked."""
         loss_fn = VesselSDDL(sddl_spacing_xyz=ISOTROPIC)
         assert isinstance(loss_fn.surface_logic, torch.nn.Module)
-
-
-class TestSurfaceDilationLogicBoundaryKsizeZero:
-    """Tests for the boundary_ksize <= 0 guard in _compute_boundary."""
-
-    def test_boundary_ksize_zero_returns_zeros(self):
-        """_compute_boundary returns all-zeros when boundary_ksize is 0."""
-        logic = SurfaceDilationLogic(
-            spacing_xyz=ISOTROPIC,
-            tau_mm="auto",
-            tau_safety_factor=1.25,
-            boundary_ksize=0,
-            eps=1e-6,
-        )
-        p = torch.rand(2, 3, 8, 8, 8)
-        result = logic._soft_boundary(p)
-        assert torch.all(result == 0)
-        assert result.shape == p.shape

@@ -109,7 +109,7 @@ def test_real_losses_accept_their_documented_params():
     loss_registry.check_loss_params(
         "volumetric_sddl",
         loss_registry.get_loss("volumetric_sddl"),
-        {"tau_mm": 2.0, "tau_safety_factor": 1.5, "boundary_ksize": 3},
+        {"tau_mm": 2.0, "tau_safety_factor": 1.5, "far_weight": 0.5},
         reserved={"sddl_spacing_xyz"},
     )
     loss_registry.check_loss_params(
