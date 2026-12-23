@@ -14,6 +14,10 @@ All notable changes to MIST are listed here, newest first. MIST follows
   confidently wrong, it keeps a strong gradient on distant false positives. See
   [Distance-weighted cross entropy](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#distance-weighted-cross-entropy).
 - GSL is replaced by DWCE; configurations naming GSL report a migration error.
+- **Fix saturated DWCE gradients.** Evaluate foreground binary cross entropy
+  directly from class-vs-rest logits, preserving correction on confident false
+  positives and false negatives without clamping log probabilities. Distance
+  weights, normalization, and the Dice+CE composite are unchanged.
 
 ## 3.1.1 — 2026-12-21
 

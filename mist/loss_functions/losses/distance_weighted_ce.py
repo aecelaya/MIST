@@ -6,7 +6,6 @@ import torch
 from torch.nn import functional as F
 
 from mist.loss_functions.loss_registry import register_loss
-from mist.loss_functions.loss_utils import log1mexp
 from mist.loss_functions.losses.dice_cross_entropy import DiceCELoss
 
 
@@ -33,6 +32,10 @@ class DistanceWeightedCELoss(DiceCELoss):
     For a class absent from the case the normalized DTM is all ones, so the
     term reduces to the mean binary cross-entropy and still penalizes false
     positives.
+
+    Binary cross entropy is evaluated in float32 from each foreground class's
+    logit minus logsumexp of the other logits. This avoids clamping log(1 - p)
+    and preserves corrective gradients for saturated predictions.
 
     Attributes:
         power: Exponent on |dtm| for the voxel weights.
@@ -100,18 +103,21 @@ class DistanceWeightedCELoss(DiceCELoss):
         if alpha >= 1.0:
             return region_loss
 
-        # 2. Distance-weighted term on foreground classes only, in float32 so
-        # the logs stay stable under mixed precision.
-        y_true_onehot, _ = self.preprocess(y_true, y_pred)
-        if not self.exclude_background:
-            y_true_onehot = y_true_onehot[:, 1:]
-        log_p = F.log_softmax(y_pred.float(), dim=1)[:, 1:]
-        log_not_p = log1mexp(log_p)
-        weights = dtm[:, 1:].float().abs() ** self.power
-
-        bce = -(y_true_onehot * log_p + (1.0 - y_true_onehot) * log_not_p)
-        numerator = torch.sum(weights * bce, dim=self.spatial_dims_3d)
-        denominator = torch.sum(weights, dim=self.spatial_dims_3d) + self.avoid_division_by_zero
-        distance_loss = torch.mean(numerator / denominator)
+        # 2. Each class-vs-rest margin has sigmoid equal to that class's
+        # softmax probability. BCEWithLogits evaluates the same binary CE
+        # without rounding or clamping log(1 - p), preserving corrective
+        # gradients even when a false positive saturates the softmax.
+        logits = y_pred.float()
+        terms = []
+        for c in range(1, logits.shape[1]):
+            rest = torch.cat((logits[:, :c], logits[:, c + 1 :]), dim=1)
+            margin = logits[:, c] - torch.logsumexp(rest, dim=1)
+            target = (y_true[:, 0] == c).float()
+            bce = F.binary_cross_entropy_with_logits(margin, target, reduction="none")
+            weights = dtm[:, c].float().abs().pow(self.power)
+            numerator = (weights * bce).sum(dim=(1, 2, 3))
+            denominator = weights.sum(dim=(1, 2, 3)) + self.avoid_division_by_zero
+            terms.append(numerator / denominator)
+        distance_loss = torch.stack(terms, dim=1).mean()
 
         return alpha * region_loss + (1.0 - alpha) * distance_loss
