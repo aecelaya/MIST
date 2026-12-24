@@ -817,7 +817,8 @@ both terms):
 
 The `--composite-loss-weighting` CLI flag accepts the schedule name and
 automatically writes the full default parameter set to `config.json`. Fine-tune
-the parameters afterward by editing `config.json` directly.
+the parameters afterward by editing `config.json` directly, then leave the flag
+off: passing it again resets them, including a custom `end_val`, to the defaults.
 
 !!! note "`end_val` — keeping a floor under the region term"
 
