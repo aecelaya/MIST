@@ -14,15 +14,16 @@ distance maps in millimetres, and fixes to the experimental SDDL losses.
 
 - **Loss parameters in the config.** `training.loss.params` passes keyword
   arguments to the loss, such as `{"tau_mm": 2.0}` for the SDDL losses. Training
-  stops at startup on a name the loss doesn't accept, and switching losses with
-  `--loss` clears the parameters. See
+  stops at startup on a name the loss doesn't accept. Switching losses with
+  `--loss` keeps `exclude_background` (except for `dice`) and clears the rest. See
   [Loss parameters](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-parameters).
 
 ### Changed
 
 - **New configs leave background out of the Dice term.** `mist_analyze` now
-  writes `training.loss.params.exclude_background: true` for Dice + CE. Cross
-  entropy still includes background. Existing configs behave as before.
+  writes `training.loss.params.exclude_background: true` for Dice + CE, which
+  slightly improved tumor Dice on LiTS and KiTS. Cross entropy still includes
+  background. Existing configs behave as before.
 - **Decaying alpha schedules end at 0.3 instead of 0.** With `linear` and
   `cosine`, Dice + CE now keeps some weight to the end of training; without it,
   small structures were under-segmented in our tests. Configs that already store
