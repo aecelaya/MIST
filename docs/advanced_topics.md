@@ -665,18 +665,19 @@ their constructor defaults when a parameter is omitted:
 }
 ```
 
-| Loss              | Parameters                                                                                         |
-| ----------------- | -------------------------------------------------------------------------------------------------- |
-| All losses        | `exclude_background`: leave class 0 out of Dice only; new Dice+CE configs set `true`, omitted values use `false`         |
-| `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                  |
-| `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `far_weight` (default 1.0), `eps` |
-| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (default 0.5), `iterations`, `smooth`                    |
+| Loss              | Parameters                                                                                                       |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| All losses        | `exclude_background`: leave class 0 out of Dice only; new Dice+CE configs set `true`, omitted values use `false` |
+| `cldice`          | `iterations` (default 10), `smooth` (default 1.0)                                                                |
+| `volumetric_sddl` | `tau_mm` (default `"auto"`), `tau_safety_factor` (default 1.25), `far_weight` (default 1.0), `eps`               |
+| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (default 0.5), `iterations`, `smooth`                                  |
 
 MIST checks the names when training starts and stops with an error on a name
 the loss doesn't accept, suggesting the closest match. MIST sets the SDDL
 losses' voxel spacing itself, so `params` can't set `sddl_spacing_xyz`.
-Choosing a different loss with `--loss` clears `params`, which belonged to the
-previous loss.
+Choosing a different loss with `--loss` keeps `exclude_background` and clears the
+other `params`, which belonged to the previous loss. Switching to `dice` clears
+`exclude_background` too; set it again if you switch back to `dice_ce`.
 
 `exclude_background` changes only the Dice term. CE always includes the
 background, and the boundary, distance, surface and clDice terms always leave
@@ -776,14 +777,14 @@ DTMs, and when scheduling is likely to help. All losses default to
 $\alpha = 0.5$ (equal weighting of both terms) when `composite_loss_weighting`
 is `null` or set to `constant` with no explicit `value`.
 
-| Loss                               | Terms blended                                | Requires `--compute-dtms` | Default $\alpha$ | When to use scheduling                                                                                                                                                                       |
-| ---------------------------------- | -------------------------------------------- | :-----------------------: | :--------------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bl`                               | (Dice + CE) + Boundary                       |            Yes            |       0.5        | Rarely needed — DTM-normalized boundary term is stable from epoch 0.                                                                                                                         |
-| `hdos`                             | (Dice + CE) + One-sided Hausdorff            |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
-| `gsl`                             | (Dice + CE) + Generalized Surface           |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                         |
-| `cldice`                           | (Dice + CE) + Soft skeleton (topology)       |            No             |       0.5        | **Recommended** — skeleton term is unreliable early in training; a linear or cosine schedule lets Dice + CE dominate until predictions stabilize.                                            |
-| `volumetric_sddl` _(experimental)_ | (Dice + CE) + surface band term              |            No             |       0.5        | May help — boundary term can be noisier early in training.                                                                                                                                   |
-| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + surface band term     |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: $\alpha$ only sets the outer surface blend; the inner clDice blend is fixed at `cldice_alpha` (0.5).    |
+| Loss                               | Terms blended                            | Requires `--compute-dtms` | Default $\alpha$ | When to use scheduling                                                                                                                                                                                     |
+| ---------------------------------- | ---------------------------------------- | :-----------------------: | :--------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bl`                               | (Dice + CE) + Boundary                   |            Yes            |       0.5        | Rarely needed — DTM-normalized boundary term is stable from epoch 0.                                                                                                                                       |
+| `hdos`                             | (Dice + CE) + One-sided Hausdorff        |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                                       |
+| `gsl`                              | (Dice + CE) + Generalized Surface        |            Yes            |       0.5        | Rarely needed — same reason as `bl`.                                                                                                                                                                       |
+| `cldice`                           | (Dice + CE) + Soft skeleton (topology)   |            No             |       0.5        | **Recommended** — skeleton term is unreliable early in training; a linear or cosine schedule lets Dice + CE dominate until predictions stabilize.                                                          |
+| `volumetric_sddl` _(experimental)_ | (Dice + CE) + surface band term          |            No             |       0.5        | May help — boundary term can be noisier early in training.                                                                                                                                                 |
+| `vessel_sddl` _(experimental)_     | ((Dice+CE) + clDice) + surface band term |            No             |       0.5        | May help — same reason as `volumetric_sddl`; consider combining with a `cldice`-style schedule. Note: $\alpha$ only sets the outer surface blend; the inner clDice blend is fixed at `cldice_alpha` (0.5). |
 
 `composite_loss_weighting` is stored in `config.json` as a `{name, params}`
 object under `training.loss`, or set to `null` to disable it (equal weighting of
@@ -856,8 +857,7 @@ the parameters afterward by editing `config.json` directly.
 
 ### Examples
 
-Run the full pipeline with the generalized surface loss and a
-constant alpha:
+Run the full pipeline with the generalized surface loss and a constant alpha:
 
 ```console
 mist_run_all --data /path/to/dataset.json \
