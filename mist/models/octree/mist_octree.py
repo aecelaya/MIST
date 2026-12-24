@@ -285,6 +285,7 @@ class OctreeTokenViT(MISTModel):
         self.merge_tol = merge_tol
         self.indicator = indicator
         self.profile = False
+        self._encoder_graphs = None
 
         self.tokenizer = CNNTokenizer(in_channels, dim, self.sizes, tokenizer_width)
         self.level_embed = nn.Embedding(levels, dim)
@@ -328,6 +329,37 @@ class OctreeTokenViT(MISTModel):
             self.parent_gate.requires_grad_(False)
 
     supports_compile = True
+
+    def enable_cuda_graphs(self, max_graphs: int = 4) -> None:
+        """Opt into exact-shape CUDA replay for initial inference encoder passes.
+
+        Call after loading weights and selecting device/dtype. Capture is lazy
+        and has a startup/memory cost. Refinement, CPU and training stay eager.
+        """
+        from mist.models.octree.inference_graph import InitialEncoderGraph
+
+        self._encoder_graphs = InitialEncoderGraph(self, max_graphs)
+
+    def disable_cuda_graphs(self) -> None:
+        """Release cached inference graphs and restore eager encoder execution."""
+        self._encoder_graphs = None
+
+    def _clear_encoder_graphs(self) -> None:
+        if self._encoder_graphs is not None:
+            self._encoder_graphs.clear()
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._clear_encoder_graphs()
+        return super().train(mode)
+
+    def _apply(self, fn, recurse=True):
+        self._clear_encoder_graphs()
+        return super()._apply(fn, recurse)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        self._clear_encoder_graphs()
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def compile(self, *args, **kwargs) -> None:
         """Compile the static CNN and decoder, keeping dynamic mesh passes eager.
@@ -534,6 +566,11 @@ class OctreeTokenViT(MISTModel):
         return out
 
     def _encode(self, tokens, pos, mask, refine: bool) -> torch.Tensor:
+        if self._encoder_graphs is not None:
+            return self._encoder_graphs(tokens, pos, mask, refine)
+        return self._encode_eager(tokens, pos, mask, refine)
+
+    def _encode_eager(self, tokens, pos, mask, refine: bool) -> torch.Tensor:
         rope = self.rope(pos)
         dtype = tokens.dtype
         if tokens.device.type in ("cpu", "cuda") and torch.is_autocast_enabled(tokens.device.type):

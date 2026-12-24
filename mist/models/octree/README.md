@@ -81,6 +81,37 @@ took 15.36 seconds. Full-volume timings have one pair per case and exclude
 native-space restoration. Fewer adaptive tokens still do not yield lower
 latency than uniform in this comparison.
 
+### Optional CUDA replay
+
+After loading weights, selecting the device and calling `eval()`, inference
+callers can enable `model.enable_cuda_graphs(max_graphs=4)`. This captures only
+the initial transformer pass for each exact input shape and precision. Later
+refinement passes remain eager; no tokens are added, reordered or bucketed.
+The CNN and decoder can still use `model.compile()` independently.
+
+Run inference with gradients disabled, for example inside
+`torch.inference_mode()`. The first call for each signature warms and captures
+the encoder, so measure capture separately from steady inference. At most
+`max_graphs` captures are retained; further signatures use eager execution.
+Graphs own input/output buffers and add GPU memory use. Returned features are
+copied so a later replay cannot overwrite a previous prediction.
+
+Training, CPU execution and refinement passes use the original encoder.
+Loading weights, changing device/dtype or entering training clears captures.
+Call `model.disable_cuda_graphs()` to release the cache. Re-enable after
+directly modifying parameters or GPU math settings. Captures disable the
+autocast weight cache so they do not reference temporary mixed-precision
+weight copies after the caller's autocast context ends.
+
+In a separate matched A100/BF16 run with the same 36 windows and three paired
+rounds, adaptive median latency fell from 27.11 to 15.41 ms/window at batch 1,
+23.36 to 20.61 at batch 2, and 14.64 to 14.12 at batch 4. Uniform with replay
+took 14.93 and 9.67 ms/window at batches 1 and 4. All checked logits, meshes,
+diagnostics and three full-volume probability outputs matched exactly.
+Initial-pass replay helps most at small batches; the remaining adaptive
+refinement passes still limit batched throughput. Compare within each matched
+run because CPU dispatch timing varies across runs and hosts.
+
 ## Configuration
 
 Both registered models accept the same tokenizer parameters:

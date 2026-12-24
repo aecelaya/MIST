@@ -364,6 +364,65 @@ def test_compile_targets_static_components_and_preserves_checkpoint_keys(monkeyp
     assert set(model.state_dict()) == before
 
 
+def test_cuda_graph_option_preserves_cpu_predictions_and_training_gradients():
+    model = build(refine_frac=1, merge_tol=None).eval()
+    image = torch.randn(2, 1, 32, 32, 32)
+    keys = set(model.state_dict())
+    with torch.no_grad():
+        expected = model(image)
+        mesh = model.last_levels.clone()
+        model.enable_cuda_graphs()
+        actual = model(image)
+    assert torch.equal(actual, expected) and torch.equal(mesh, model.last_levels)
+    assert set(model.state_dict()) == keys and not model._encoder_graphs.cache
+    model.train()
+    prediction = model(image)["prediction"]
+    prediction.square().mean().backward()
+    assert model.blocks[0].qkv.weight.grad.abs().sum() > 0
+    model.disable_cuda_graphs()
+    assert model._encoder_graphs is None
+
+
+def test_encoder_graph_buffers_clear_when_model_state_changes():
+    model = build().eval()
+    with pytest.raises(ValueError, match="positive"):
+        model.enable_cuda_graphs(max_graphs=0)
+    model.enable_cuda_graphs(max_graphs=1)
+    cache = model._encoder_graphs
+    state = model.state_dict()
+    for change in [lambda: model.train(), lambda: model.float(),
+                   lambda: model.load_state_dict(state)]:
+        cache.cache["old-storage"] = object()
+        change()
+        assert not cache.cache
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA replay requires a GPU")
+def test_encoder_graph_survives_autocast_exit_and_retains_previous_outputs():
+    model = build().cuda().eval()
+    model.enable_cuda_graphs(max_graphs=1)
+    with torch.inference_mode():
+        tokens = torch.randn(1, 8, 48, device="cuda")
+        positions = torch.randn(1, 8, 3, device="cuda")
+        with torch.autocast("cuda", dtype=torch.float16):
+            expected = model._encode_eager(tokens, positions, None, False)
+            first = model._encode(tokens, positions, None, False)
+        assert torch.equal(first, expected)
+        retained = first.clone()
+        for _ in range(3):
+            tokens = torch.randn_like(tokens)
+            with torch.autocast("cuda", dtype=torch.float16):
+                expected = model._encode_eager(tokens, positions, None, False)
+                actual = model._encode(tokens, positions, None, False)
+            assert torch.equal(actual, expected) and torch.equal(first, retained)
+        assert len(model._encoder_graphs.cache) == 1
+        # A new exact shape beyond the budget uses eager execution.
+        with torch.autocast("cuda", dtype=torch.float16):
+            expected = model._encode_eager(tokens[:, :4], positions[:, :4], None, False)
+            actual = model._encode(tokens[:, :4], positions[:, :4], None, False)
+        assert torch.equal(actual, expected) and len(model._encoder_graphs.cache) == 1
+
+
 def test_uniform_and_adaptive_use_identical_fine_cnn_features():
     adaptive, uniform = build().eval(), build("octree-uniform-fine").eval()
     uniform.tokenizer.load_state_dict(adaptive.tokenizer.state_dict(), strict=True)
