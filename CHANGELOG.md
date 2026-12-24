@@ -45,6 +45,8 @@ distance maps in millimetres, and fixes to the experimental SDDL losses.
 
 ### Fixed
 
+- MIST now requires `torch<2.16`. PyTorch 2.16 removed a function that MONAI uses,
+  so importing MIST's models failed on new installs.
 - The SDDL losses skip classes that are absent from a patch. Each one used to
   add a constant to the loss without contributing a gradient.
 - `vessel_sddl` applied the scheduled alpha twice. Alpha now only balances the
