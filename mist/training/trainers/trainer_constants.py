@@ -24,11 +24,11 @@ class TrainerConstants:
     SPACING_AWARE_LOSSES: frozenset[str] = frozenset({"volumetric_sddl", "vessel_sddl"})
 
     # Loss names that require precomputed distance transform maps (DTMs).
-    DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "dwce"})
+    DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "gsl"})
 
     # Loss names that blend two terms via a schedulable alpha weight.
     COMPOSITE_LOSSES: frozenset[str] = frozenset(
-        {"bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"}
+        {"bl", "hdos", "gsl", "cldice", "volumetric_sddl", "vessel_sddl"}
     )
 
     # Constructor arguments the trainer sets for SPACING_AWARE_LOSSES, which

@@ -16,8 +16,8 @@ from mist.loss_functions.losses.dice import DiceLoss
 
 # Losses that need the voxel spacing, which MIST sets from the config.
 SPACING_KWARGS = {"sddl_spacing_xyz": (1.0, 1.0, 1.0)}
-ALL_LOSSES = ["dice", "dice_ce", "bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
-COMPOSITE_LOSSES = ["bl", "hdos", "dwce", "cldice", "volumetric_sddl", "vessel_sddl"]
+ALL_LOSSES = ["dice", "dice_ce", "bl", "hdos", "gsl", "cldice", "volumetric_sddl", "vessel_sddl"]
+COMPOSITE_LOSSES = ["bl", "hdos", "gsl", "cldice", "volumetric_sddl", "vessel_sddl"]
 
 
 @pytest.fixture(name="inputs")
@@ -55,11 +55,14 @@ def test_new_analyzed_config_uses_foreground_dice_ce(inputs):
     torch.testing.assert_close(loss(y, x), expected)
 
 
-@pytest.mark.parametrize("config", [
-    {"name": "dice_ce"},
-    {"name": "dice_ce", "params": {}},
-    {"name": "dice_ce", "params": {"exclude_background": False}},
-])
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"name": "dice_ce"},
+        {"name": "dice_ce", "params": {}},
+        {"name": "dice_ce", "params": {"exclude_background": False}},
+    ],
+)
 def test_legacy_or_explicit_config_keeps_background_dice(config, inputs):
     """Old configs and an explicit false still compute Dice over every class."""
     y, x, _ = inputs
