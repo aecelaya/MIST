@@ -247,12 +247,18 @@ class BaseTrainer(ABC):
         if self.mist_args.loss is not None:
             loss_config = self.config["training"]["loss"]
             if self.mist_args.loss != loss_config["name"] and loss_config.get("params"):
-                # The parameters belong to the previous loss.
-                print_warning(
-                    f"--loss {self.mist_args.loss}: clearing training.loss.params "
-                    f"{loss_config['params']}, which were set for '{loss_config['name']}'."
-                )
-                loss_config["params"] = {}
+                # Most parameters belong to the previous loss. exclude_background
+                # means the same thing for every loss with a CE term, so it
+                # carries over; Dice alone needs the background.
+                old_params = loss_config["params"]
+                shared = () if self.mist_args.loss == "dice" else ("exclude_background",)
+                loss_config["params"] = {k: v for k, v in old_params.items() if k in shared}
+                cleared = {k: v for k, v in old_params.items() if k not in shared}
+                if cleared:
+                    print_warning(
+                        f"--loss {self.mist_args.loss}: clearing training.loss.params "
+                        f"{cleared}, which were set for '{loss_config['name']}'."
+                    )
             loss_config["name"] = self.mist_args.loss
 
         # Overwrite the composite loss weighting if specified. Populate with
