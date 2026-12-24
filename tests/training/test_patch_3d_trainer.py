@@ -61,6 +61,44 @@ class DummyModel(nn.Module):
         return {"prediction": pred, "deep_supervision": None}
 
 
+@pytest.mark.parametrize("amp", [False, True])
+def test_training_step_includes_learned_octree_policy_loss(monkeypatch, amp):
+    from mist.models.model_registry import get_model_from_registry
+    from mist.utils import hardware
+
+    monkeypatch.setattr(
+        hardware, "autocast_context",
+        lambda enabled: torch.autocast("cpu", dtype=torch.bfloat16, enabled=enabled is True),
+    )
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        model = get_model_from_registry(
+            "octree-adaptive", in_channels=1, out_channels=3, patch_size=[32] * 3,
+            dim=48, heads=4, depth=1, coarse=16, tokenizer_width=4,
+            train_frac_range=None, indicator="learned", indicator_width=8,
+            learned_merge_threshold=None,
+        ).train()
+        trainer = object.__new__(Patch3DTrainer)
+        trainer.config = {"training": {"amp": amp, "grad_clip_norm": 100.0}}
+        state = {
+            "model": model, "optimizer": torch.optim.SGD(model.parameters(), lr=0),
+            "loss_function": lambda y_pred, **_: y_pred.sum() * 0,
+            "alpha": None, "grad_scaler": torch.amp.GradScaler("cpu", enabled=False),
+        }
+        batch = {
+            "image": torch.randn(1, 1, 32, 32, 32),
+            "label": torch.zeros(1, 1, 32, 32, 32, dtype=torch.long),
+        }
+        batch["label"][:, :, 8:24, 8:24, 8:24] = 2
+        loss = trainer.training_step(state=state, data=batch)
+        assert torch.isfinite(loss) and loss > 0
+        assert model.learned_indicator.split.weight.grad.abs().sum() > 0
+        assert model.learned_indicator.merge[-1].weight.grad.abs().sum() > 0
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
 @contextmanager
 def no_op_autocast() -> Any:
     """CPU-safe replacement for torch.autocast."""

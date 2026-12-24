@@ -7,7 +7,8 @@ through `out_channels`.
 
 The default cell hierarchy is **32³ → 16³ → 8³**. Uniform-fine uses one pass
 with all 8³ cells: **4,096 attention tokens per 128³ window**. Adaptive mode
-starts with 32³ cells, then refines and merges leaves using multiclass entropy.
+starts with 32³ cells, then refines and merges leaves using multiclass entropy
+or the opt-in learned split/merge indicator.
 
 ## Shared image features
 
@@ -111,6 +112,64 @@ diagnostics and three full-volume probability outputs matched exactly.
 Initial-pass replay helps most at small batches; the remaining adaptive
 refinement passes still limit batched throughput. Compare within each matched
 run because CPU dispatch timing varies across runs and hosts.
+
+## Learned split and merge indicator
+
+Set `indicator="learned"` on `octree-adaptive` to use two policy heads on the
+shared CNN pyramid. The CNN runs once per window, and the policy's image
+projections are cached for that forward. Each decision also uses the current
+transformer feature grid, cell level and pass index. The merge head sees the
+mean and channel range over all eight siblings. It scores their parent group,
+rather than deciding independently for each child.
+
+Split probabilities feed the existing top-k or Dörfler marking rule. A merge
+requires eight actual sibling leaves, merge probability at least
+`learned_merge_threshold` (default 0.9), parent split probability below 0.5,
+and no foreground safety band. Balancing remains unchanged. In learned mode,
+`merge_tol` is unused; set `learned_merge_threshold=None` to disable merging.
+The nominal marking budget is unchanged, but balancing and merging can change
+the resulting token count, which must be measured for comparisons.
+
+The heads have supervised losses during training. By default,
+`indicator_focus_classes=None` selects every nonzero internal class index:
+`[1, 2]` for LiTS, or `[1, ..., n_classes - 1]` generally. Split targets identify
+any focused foreground presence or classification error, including confident
+false positives. Explicit lists override this default; `[2]` focuses on tumor
+alone in LiTS. An explicit empty list `[]` instead uses mixed ground-truth
+labels and current classification errors without a class focus.
+Max pooling preserves even a single focus-class voxel. Merge
+targets remain conservative for **all** classes: the whole parent voxel block
+must be homogeneous and correctly predicted, with no focus-class presence.
+Prediction-derived targets are detached.
+
+Only current active leaves and eligible sibling groups contribute. Binary
+cross-entropy averages positive and negative cell losses equally when both
+are present. MIST adds
+`indicator_loss_weight * (split_loss + indicator_merge_loss_weight * merge_loss) / (1 + indicator_merge_loss_weight)`
+to the existing segmentation/deep-supervision loss. Defaults are 0.1 and 1.0.
+The epoch model-statistics log includes `indicator_split_loss` and
+`indicator_merge_loss`. Both `Patch3DTrainer` and precision calibration include
+the policy backward pass automatically.
+
+Labels are supplied to the loss after forward, never to the CNN, policy heads,
+or inference. Standalone training loops must add
+`model.compute_auxiliary_loss(output, labels)` when it returns a loss. Policy
+logits and masks are returned in `output["auxiliary_supervision"]` only during
+learned-policy training. Evaluation returns the ordinary segmentation tensor.
+
+`indicator_width` controls the small policy heads (default 32).
+`indicator_detach_features=True` trains the heads while stopping their loss
+gradients into both the CNN and current transformer state. This supports a
+comparison of shared versus detached feature learning. Setting
+`indicator_merge_loss_weight=0` gives a split-only loss; disable learned merging
+as well for a split-only experiment.
+
+Entropy remains the default, so existing checkpoints retain their original
+keys and behavior. Learned mode introduces new weights that need training;
+it cannot be enabled on an old checkpoint as an inference-only switch.
+Uniform-fine retains its fixed mesh and ignores the learned-policy option.
+The policies are octree-specific and add no global configuration or inference
+CUDA Graph setting.
 
 ## Configuration
 

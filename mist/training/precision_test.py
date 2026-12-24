@@ -119,6 +119,16 @@ def measure_steps(
                 loss = mean(output["prediction"]) + sum(mean(extra) for extra in extras)
             else:
                 loss = mean(output)
+        auxiliary_loss = getattr(model, "compute_auxiliary_loss", None)
+        if auxiliary_loss is not None and isinstance(output, dict) and output.get("auxiliary_supervision"):
+            # Exercise the same auxiliary backward/memory path as training.
+            labels = torch.randint(
+                output["prediction"].shape[1],
+                (batch_size, 1, *model_kwargs["patch_size"]), device=device,
+            )
+            extra = auxiliary_loss(output, labels)
+            if extra is not None:
+                loss = loss + extra
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()

@@ -179,6 +179,18 @@ class Patch3DTrainer(BaseTrainer):
                     dtm=dtm,
                 )
 
+        # Some models expose supervised policy/auxiliary heads separately from
+        # segmentation deep supervision. Labels are supplied here, never to
+        # model.forward or inference. DDP still sees their logits in output.
+        unwrapped = model.module if isinstance(
+            model, torch.nn.parallel.DistributedDataParallel
+        ) else model
+        auxiliary_loss = getattr(unwrapped, "compute_auxiliary_loss", None)
+        if auxiliary_loss is not None:
+            extra = auxiliary_loss(output, label)
+            if extra is not None:
+                loss = loss + extra
+
         # Gradient scaling keeps small FP16 gradients from becoming zero, and
         # skips steps whose gradients overflow. It does nothing unless training
         # uses FP16.

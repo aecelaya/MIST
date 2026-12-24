@@ -14,7 +14,7 @@ passes gather their leaf features from its cached maps.
 Adaptive mode is the AMR loop, one transformer pass per iteration:
 
     solve    run the transformer on the current leaves and decode
-    estimate mean softmax entropy per leaf, plus a foreground safety band
+    estimate entropy or learned split/merge probabilities, plus a safety band
     mark     top-k fraction or Dörfler set of the refinable leaves
     refine   marked leaves split into their 8 children
     coarsen  8 sibling leaves merge into their parent when all are confident
@@ -45,11 +45,12 @@ from torch import nn
 
 from mist.models.base_model import MISTModel
 from mist.models.octree.layers import Decoder, Rotary3D, TransformerBlock, cell_centers
+from mist.models.octree.learned_indicator import LearnedIndicator, indicator_losses
 from mist.models.octree.tokenizer import CNNTokenizer
 
 MODES = ("uniform", "adaptive")
 MARKING = ("topk", "dorfler")
-INDICATORS = ("cells", "decoder")
+INDICATORS = ("cells", "decoder", "learned")
 
 
 class _TokenLayout(NamedTuple):
@@ -199,13 +200,23 @@ class OctreeTokenViT(MISTModel):
             all merge into their parent. None turns merging off.
         share_refine_weights: If False, passes after the first use their own
             transformer layers.
-        indicator: "cells" (a linear head on the finest-cell feature grid
-            scores intermediate passes; the decoder runs once) or "decoder"
-            (decode to voxels after every pass and score that).
+        indicator: "cells" (entropy from the cheap cell head), "decoder"
+            (entropy from full voxel predictions), or "learned" (split/merge
+            heads on cached CNN features and the current transformer state).
         tokenizer_width: Width of the CNN stem; subsequent stages grow to
             at most eight times this width. Default 16.
         parent_gate_init: Initial bounded parent residual contribution for
             the CNN tokenizer, in [0, 1). Default 0.1.
+        indicator_width: Learned-policy hidden width, default 32.
+        indicator_loss_weight: Weight of the normalized policy loss, default 0.1.
+        indicator_merge_loss_weight: Merge/split relative loss weight, default 1.
+        indicator_focus_classes: Foreground class indices to prioritize in split
+            targets; None selects all nonzero classes, [] uses geometry/errors
+            without class focus. Merging still protects every class.
+        indicator_detach_features: Stop policy-loss gradients into shared CNN
+            and transformer features while training the heads themselves.
+        learned_merge_threshold: Minimum merge probability, default 0.9;
+            None disables learned merging. merge_tol applies only to entropy.
 
     Set `profile = True` to record per-stage milliseconds in last_stats["ms"]
     (synchronizes the GPU between stages, so only for measurement).
@@ -233,6 +244,12 @@ class OctreeTokenViT(MISTModel):
         indicator: str = "cells",
         tokenizer_width: int = 16,
         parent_gate_init: float = 0.1,
+        indicator_width: int = 32,
+        indicator_loss_weight: float = 0.1,
+        indicator_merge_loss_weight: float = 1.0,
+        indicator_focus_classes: Sequence[int] | None = None,
+        indicator_detach_features: bool = False,
+        learned_merge_threshold: float | None = 0.9,
     ):
         super().__init__()
         if levels < 1 or not isinstance(coarse, int) or coarse < 2:
@@ -258,6 +275,21 @@ class OctreeTokenViT(MISTModel):
             raise ValueError("merge_tol must be nonnegative (entropy in nats) or None.")
         if indicator not in INDICATORS:
             raise ValueError(f"Unknown indicator '{indicator}'. Choose from {INDICATORS}.")
+        if not isinstance(indicator_width, int) or indicator_width < 2:
+            raise ValueError("indicator_width must be an integer >= 2.")
+        if any(not math.isfinite(w) or w < 0 for w in
+               [indicator_loss_weight, indicator_merge_loss_weight]):
+            raise ValueError("Indicator loss weights must be finite and nonnegative.")
+        focus_classes = (
+            tuple(range(1, n_classes))
+            if indicator_focus_classes is None else tuple(indicator_focus_classes)
+        )
+        if len(set(focus_classes)) != len(focus_classes) or any(
+            not isinstance(c, int) or not 0 < c < n_classes for c in focus_classes
+        ):
+            raise ValueError("indicator_focus_classes must contain distinct foreground class indices.")
+        if learned_merge_threshold is not None and not 0 <= learned_merge_threshold <= 1:
+            raise ValueError("learned_merge_threshold must be in [0, 1] or None.")
         if not 0 <= parent_gate_init < 1:
             raise ValueError("parent_gate_init must be in [0, 1).")
         if mode not in MODES:
@@ -284,6 +316,10 @@ class OctreeTokenViT(MISTModel):
         self.band_eps = band_eps
         self.merge_tol = merge_tol
         self.indicator = indicator
+        self.indicator_loss_weight = indicator_loss_weight
+        self.indicator_merge_loss_weight = indicator_merge_loss_weight
+        self.indicator_focus_classes = focus_classes
+        self.learned_merge_threshold = learned_merge_threshold
         self.profile = False
         self._encoder_graphs = None
 
@@ -309,7 +345,12 @@ class OctreeTokenViT(MISTModel):
         # Per-cell class logits from the finest-cell feature grid, for the
         # indicator of intermediate passes (and their deep supervision).
         self.cell_head = (
-            nn.Conv3d(dim, n_classes, 1) if mode == "adaptive" and indicator == "cells" else None
+            nn.Conv3d(dim, n_classes, 1)
+            if mode == "adaptive" and indicator in ("cells", "learned") else None
+        )
+        self.learned_indicator = (
+            LearnedIndicator(dim, levels, indicator_width, indicator_detach_features)
+            if mode == "adaptive" and indicator == "learned" else None
         )
 
         scale = torch.tensor(patch_size, dtype=torch.float32)
@@ -355,6 +396,9 @@ class OctreeTokenViT(MISTModel):
 
     def _apply(self, fn, recurse=True):
         self._clear_encoder_graphs()
+        # Loss statistics are transient device tensors, not model buffers.
+        self._indicator_sums = None
+        self._indicator_samples = 0
         return super()._apply(fn, recurse)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
@@ -391,14 +435,42 @@ class OctreeTokenViT(MISTModel):
         """Reset counters before an epoch; evaluation does not contribute."""
         self._training_stats = {}
         self._training_samples = 0
+        self._indicator_sums = None
+        self._indicator_samples = 0
 
     def get_training_stats(self) -> dict[str, float]:
         """Sample-weighted means for this rank's training epoch."""
-        return (
+        stats = (
             {k: v / self._training_samples for k, v in self._training_stats.items()}
             if self._training_samples
             else {}
         )
+        if self._indicator_samples:
+            split, merge = (self._indicator_sums / self._indicator_samples).tolist()
+            stats.update(indicator_split_loss=split, indicator_merge_loss=merge)
+        return stats
+
+    def compute_auxiliary_loss(self, output: dict, target: torch.Tensor):
+        """Supervise learned policies from labels after forward; never during inference.
+
+        Patch3DTrainer invokes this optional model hook. Keeping labels out of
+        forward makes prediction and sliding-window inference label-independent.
+        """
+        records = output.get("auxiliary_supervision")
+        if not records:
+            return None
+        if target.shape != (output["prediction"].shape[0], 1, *self.patch_size):
+            raise ValueError("Indicator targets must match the model's batched voxel labels.")
+        split, merge = indicator_losses(records, target, self.sizes, self.indicator_focus_classes)
+        if self.training:
+            batch = target.shape[0]
+            values = torch.stack([split, merge]).detach() * batch
+            self._indicator_sums = (
+                values if self._indicator_sums is None else self._indicator_sums + values
+            )
+            self._indicator_samples += batch
+        weight = self.indicator_merge_loss_weight
+        return self.indicator_loss_weight * (split + weight * merge) / (1 + weight)
 
     def forward_for_memory_estimation(self, x: torch.Tensor) -> torch.Tensor:
         """Static full-grid pass for MIST's activation planner, including all levels.
@@ -408,6 +480,10 @@ class OctreeTokenViT(MISTModel):
         usual activation estimate still needs verification on the real GPU.
         """
         image_features = self._image_features(x)
+        indicator_features = (
+            self.learned_indicator.prepare(image_features)
+            if self.learned_indicator is not None else None
+        )
         prev = None
         levels = [self.uniform_level] if self.mode == "uniform" else range(self.n_levels)
         for pass_index, level in enumerate(levels):
@@ -420,6 +496,10 @@ class OctreeTokenViT(MISTModel):
             h = self._encode(tokens, pos, None, refine=pass_index > 0)
             fmap = h.transpose(1, 2).reshape(x.shape[0], -1, *self.grids[level])
             if self.mode == "adaptive" and level < self.n_levels - 1:
+                if self.learned_indicator is not None:
+                    self.learned_indicator(
+                        indicator_features, upsample(fmap, self._block(level)), pass_index
+                    )
                 if self.cell_head is not None:
                     self.cell_head(upsample(fmap, self._block(level)))
                 else:
@@ -674,13 +754,36 @@ class OctreeTokenViT(MISTModel):
 
     # Forward ------------------------------------------------------------------
 
+    def _learned_merge_candidates(self, mesh, active):
+        """Parents whose eight children are current leaves of one level."""
+        return [None] + [
+            (_pool(mesh.leaves(level)[:, None].float(), 2, "min")[:, 0] > 0)
+            & active[:, None, None, None]
+            for level in range(1, self.n_levels)
+        ]
+
+    def _learned_merge_flags(self, candidates, split_logits, merge_logits, bands):
+        """Confident sibling merges, guarded by parent split risk and safety bands."""
+        flags = [None]
+        for level in range(1, self.n_levels):
+            protected = _pool(bands[level][:, None].float(), 2, "max")[:, 0] > 0
+            safe = candidates[level] & ~protected
+            safe &= merge_logits[level].sigmoid() >= self.learned_merge_threshold
+            safe &= split_logits[level - 1].sigmoid() < 0.5
+            flags.append(upsample(safe, 2))
+        return flags
+
     def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
         """Logits in eval; in training a dict with "prediction" and the earlier passes' logits."""
         if x.ndim != 5 or tuple(x.shape[2:]) != self.patch_size:
             raise ValueError(f"Expected (B, C, {self.patch_size}), got {tuple(x.shape)}.")
         b = x.shape[0]
         self._ms, self._t = {}, time.perf_counter()
+        learned = self.mode == "adaptive" and self.indicator == "learned"
+        if learned and self.learned_indicator is None:
+            raise RuntimeError("Learned refinement requires a model constructed with indicator='learned'.")
         image_features = self._image_features(x)
+        indicator_features = self.learned_indicator.prepare(image_features) if learned else None
         self._tick("tokenizer", x.device)
         start = self.uniform_level if self.mode == "uniform" else 0
         mesh = OctreeMesh(
@@ -689,9 +792,10 @@ class OctreeTokenViT(MISTModel):
         )
         mesh._uniform_level = start
         max_passes = 1 if self.mode == "uniform" else self.n_levels
-        cells = self.mode == "adaptive" and self.indicator == "cells"
+        cells = self.mode == "adaptive" and self.indicator in ("cells", "learned")
 
         aux, prev, logits = [], None, None
+        indicator_records = []
         active = torch.ones(b, dtype=torch.bool, device=x.device)
         stats = {"tokens": 0.0, "passes": 0}
         split_count = mesh.levels.new_zeros(())
@@ -729,14 +833,42 @@ class OctreeTokenViT(MISTModel):
             else:
                 step_logits = self.decoder(prev, x)
             aux.append(step_logits)
-            scores, bands = self.estimate(step_logits)
+            if learned:
+                split_logits, merge_logits = self.learned_indicator(indicator_features, prev, p)
+                scores = [score.sigmoid() for score in split_logits]
+                bands = (
+                    self.estimate(step_logits)[1] if self.band_eps is not None
+                    else [torch.zeros_like(score, dtype=torch.bool) for score in scores]
+                )
+                if self.training:
+                    split_masks = [
+                        mesh.leaves(level) & active[:, None, None, None]
+                        for level in range(self.n_levels - 1)
+                    ]
+            else:
+                scores, bands = self.estimate(step_logits)
             self._tick("estimate", x.device)
 
             marks = self.mark(mesh, scores, bands)
             marks = [mark & active[:, None, None, None] for mark in marks]
             mesh.refine(marks)
             split_count += sum(m.sum() for m in marks)
-            if self.merge_tol is not None:
+            if learned:
+                candidates = self._learned_merge_candidates(mesh, active)
+                if self.training:
+                    indicator_records.append({
+                        "split_logits": split_logits[:-1], "split_masks": split_masks,
+                        "merge_logits": merge_logits[1:], "merge_masks": candidates[1:],
+                        "state_logits": step_logits.detach(),
+                    })
+                if self.learned_merge_threshold is not None:
+                    flags = self._learned_merge_flags(
+                        candidates, split_logits, merge_logits, bands
+                    )
+                    mid = mesh.count()
+                    mesh.coarsen(flags)
+                    merged_leaf_count += (mid - mesh.count()).sum()
+            elif self.merge_tol is not None:
                 flags = [None] + [
                     (scores[level] < self.merge_tol) & ~bands[level] & active[:, None, None, None]
                     for level in range(1, self.n_levels)
@@ -797,5 +929,8 @@ class OctreeTokenViT(MISTModel):
                 self._training_stats[key] = self._training_stats.get(key, 0.0) + b * value
             self._training_samples += b
             # MIST's DeepSupervisionLoss handles interpolation of cell logits.
-            return {"prediction": logits, "deep_supervision": aux}
+            output = {"prediction": logits, "deep_supervision": aux}
+            if learned:
+                output["auxiliary_supervision"] = indicator_records
+            return output
         return logits

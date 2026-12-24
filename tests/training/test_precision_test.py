@@ -20,6 +20,35 @@ MODEL_KWARGS = {
 }
 
 
+def test_precision_measurement_exercises_learned_policy_loss(monkeypatch):
+    calls = []
+    from mist.models.octree.mist_octree import OctreeTokenViT
+
+    original = OctreeTokenViT.compute_auxiliary_loss
+
+    def capture(self, output, target):
+        result = original(self, output, target)
+        calls.append(result is not None)
+        return result
+
+    monkeypatch.setattr(OctreeTokenViT, "compute_auxiliary_loss", capture)
+    monkeypatch.setattr(constants, "SPEED_TEST_WARMUP_STEPS", 1)
+    monkeypatch.setattr(constants, "SPEED_TEST_STEPS", 1)
+    old_threads = pt.torch.get_num_threads()
+    pt.torch.set_num_threads(2)
+    try:
+        measured = pt.measure_steps(
+            "octree-adaptive",
+            {**MODEL_KWARGS, "patch_size": [32] * 3, "dim": 48,
+             "heads": 4, "depth": 1, "coarse": 16, "tokenizer_width": 4,
+             "indicator": "learned", "indicator_width": 8, "train_frac_range": None},
+            1, False,
+        )
+    finally:
+        pt.torch.set_num_threads(old_threads)
+    assert measured.seconds_per_step > 0 and calls == [True, True]
+
+
 def _plan(patch=(64, 64, 64), batch=4, gib=10.0):
     return Plan(list(patch), batch, gib * GIB)
 
