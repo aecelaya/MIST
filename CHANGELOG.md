@@ -21,42 +21,37 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## 3.1.1 — 2026-12-21
 
-Foreground-only Dice defaults, validated loss parameters, and physical-spacing DTMs.
+New defaults for Dice + CE and alpha schedules, configurable loss parameters,
+distance maps in millimetres, and fixes to the experimental SDDL losses.
 
 ### Added
 
-- **`training.loss.params`.** Passes keyword arguments to the loss, such as
-  `{"tau_mm": 2.0}` for the SDDL losses. MIST
-  checks the names when training starts and stops on one the loss doesn't
-  accept. `--loss` with a different loss clears them. Configs without the key
-  train as before. See
+- **Loss parameters in the config.** `training.loss.params` passes keyword
+  arguments to the loss, such as `{"tau_mm": 2.0}` for the SDDL losses. Training
+  stops at startup on a name the loss doesn't accept, and switching losses with
+  `--loss` clears the parameters. See
   [Loss parameters](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-parameters).
 
 ### Changed
 
-- **Foreground-only Dice in new Dice+CE configs.** Starting in 3.1.1,
-  `mist_analyze` writes
-  `training.loss.params.exclude_background: true`. Set it to `false` to include
-  background in the Dice term. Cross entropy still includes background. Existing
-  configs that omit the parameter retain background inclusion, including on
-  resumed runs. Other loss constructor defaults are unchanged.
-- **Decaying alpha schedules end at 0.3.** `linear` and `cosine` now default to
-  `end_val: 0.3` instead of 0, so Dice + CE keeps some weight in composite
-  losses to the end of training. Driving it to 0 under-segmented small
-  structures in tests. Configs that already store `end_val` are unchanged; set
-  `end_val: 0.0` for the old default.
-- **DTMs measure distance in millimetres.** `--compute-dtms` now uses the voxel
-  spacing, so on anisotropic data a voxel on the coarse axis counts its full
-  physical length instead of 1. DTMs written by earlier versions still train;
-  run preprocessing again with `--compute-dtms` to get the new ones. With
-  `normalize_dtms: false`, values change from voxels to millimetres.
+- **New configs leave background out of the Dice term.** `mist_analyze` now
+  writes `training.loss.params.exclude_background: true` for Dice + CE. Cross
+  entropy still includes background. Existing configs behave as before.
+- **Decaying alpha schedules end at 0.3 instead of 0.** With `linear` and
+  `cosine`, Dice + CE now keeps some weight to the end of training; without it,
+  small structures were under-segmented in our tests. Configs that already store
+  `end_val` are unchanged.
+- **Distance maps are in millimetres.** `--compute-dtms` now accounts for voxel
+  spacing, which matters on anisotropic data. Existing DTMs still work; rerun
+  preprocessing with `--compute-dtms` to update them.
 
 ### Fixed
 
-- `vessel_sddl` applied the scheduled alpha twice, giving weights alpha² on
-  Dice + CE, alpha(1 − alpha) on clDice and 1 − alpha on the surface term. The
-  inner clDice blend is now fixed by `cldice_alpha` (default 0.5), and alpha
-  only weights clDice against the surface term.
+- The SDDL losses skip classes that are absent from a patch. Each one used to
+  add a constant to the loss without contributing a gradient.
+- `vessel_sddl` applied the scheduled alpha twice. Alpha now only balances the
+  clDice composite against the surface term, and the new `cldice_alpha`
+  (default 0.5) sets the mix inside the composite.
 
 ## 3.1.0 — 2026-12-13
 
@@ -102,7 +97,7 @@ memory. Install with `pip install "mist-medical[zarr]"`.
   with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
   NumPy data.
 
-### Fixes
+### Fixed
 
 - **Shifted predictions on the original image grid.** Restoring predictions
   could offset them after flips and resampling, even when the output headers
@@ -139,7 +134,7 @@ memory. Install with `pip install "mist-medical[zarr]"`.
 
 A patch release that fixes the experimental surface Dice dilation losses.
 
-### Fixes
+### Fixed
 
 - The experimental `volumetric_sddl` and `vessel_sddl` losses dilated along
   swapped X and Y axes. Results change only for data whose X and Y spacing
