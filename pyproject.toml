@@ -32,7 +32,9 @@ keywords = [
     "Swin UNETR"
 ]
 dependencies = [
-    "torch",
+    # torch 2.16 removed torch.jit.interface, which MONAI (through 1.6.2) uses at
+    # import. Lift the cap once MONAI supports it.
+    "torch<2.16",
     "monai",
     "simpleitk",
     "numpy",
