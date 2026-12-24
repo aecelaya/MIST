@@ -16,6 +16,7 @@ import torch
 from torch import nn
 
 # MIST imports.
+from mist.loss_functions import loss_registry
 from mist.training.trainers import base_trainer as bt
 from mist.utils import console as console_mod
 
@@ -2701,6 +2702,34 @@ def test_loss_override_clears_params_of_previous_loss(tmp_pipeline, mist_args, m
     trainer = DummyTrainer(mist_args)
 
     assert trainer.config["training"]["loss"]["name"] == "other_loss"
+    assert trainer.config["training"]["loss"]["params"] == {}
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_loss_override_keeps_exclude_background(tmp_pipeline, mist_args, monkeypatch, value):
+    """Switching losses and back leaves the Dice background setting alone."""
+    monkeypatch.setattr(bt, "get_loss", loss_registry.get_loss)
+    results, _ = tmp_pipeline
+    _set_loss_config(
+        results, name="volumetric_sddl", params={"tau_mm": 2.5, "exclude_background": value}
+    )
+
+    for loss in ("cldice", "dice_ce"):
+        mist_args.loss = loss
+        trainer = DummyTrainer(mist_args)
+        assert trainer.config["training"]["loss"]["name"] == loss
+        assert trainer.config["training"]["loss"]["params"] == {"exclude_background": value}
+
+
+def test_loss_override_to_dice_clears_exclude_background(tmp_pipeline, mist_args, monkeypatch):
+    """Dice without CE needs the background class."""
+    monkeypatch.setattr(bt, "get_loss", loss_registry.get_loss)
+    results, _ = tmp_pipeline
+    _set_loss_config(results, name="dice_ce", params={"exclude_background": True})
+    mist_args.loss = "dice"
+
+    trainer = DummyTrainer(mist_args)
+
     assert trainer.config["training"]["loss"]["params"] == {}
 
 
