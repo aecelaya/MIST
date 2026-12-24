@@ -158,8 +158,8 @@ To run the preprocessing portion of the MIST pipeline only, use the
 - `--num-workers-preprocess`: Number of parallel workers for preprocessing.
   _(default: 1)_
 - `--compute-dtms`: Compute per-class Distance Transform Maps (DTMs) from ground
-  truth masks. DTMs encode each voxel's signed distance to the nearest label
-  boundary and are required by certain loss functions (`bl`, `hdos`, `gsl`).
+  truth masks. DTMs encode each voxel's signed distance, in millimetres, to the
+  nearest label boundary and are required by certain loss functions (`bl`, `hdos`, `gsl`).
 - `--no-preprocess`: Skip reorientation, cropping, resampling, and normalization;
   write the NIfTI arrays directly in the selected NumPy or Zarr format.
 - `--overwrite`: Write into a `--numpy` folder that already has files, or
@@ -244,7 +244,26 @@ config says. This command has the following arguments:
 
 - `--loss`: Loss function for training. _(default: `dice_ce`)_
 - `--composite-loss-weighting`: Weighting schedule for composite losses:
-  `constant`, `linear`, or `cosine`. _(default: none)_
+  `constant`, `linear`, or `cosine`. Resets the schedule's parameters in
+  `config.json` to their defaults. _(default: none)_
+
+Starting with MIST 3.1.1, new `mist_analyze` configs exclude background
+from the Dice component of Dice+CE. Control this in
+`config.json` with `training.loss.params`:
+
+```json
+"loss": {
+  "name": "dice_ce",
+  "params": { "exclude_background": true },
+  "composite_loss_weighting": null
+}
+```
+
+Set `exclude_background` to `false` to include background in Dice. CE
+includes background either way. Existing configs that omit the field
+keep background inclusion; preserve the saved setting when resuming a run.
+Changing only this loss setting for a new training run does not require
+new analysis or preprocessing. See [Loss parameters](advanced_topics.md#loss-parameters).
 
 **Training loop:**
 

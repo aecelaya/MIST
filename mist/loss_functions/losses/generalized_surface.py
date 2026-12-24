@@ -19,7 +19,7 @@ class GenSurfLoss(DiceCELoss):
     Attributes:
         smooth: Small constant for numerical stability in division.
         exclude_background: Whether to exclude the background class (channel 0)
-            from the Dice+CrossEntropy term.
+            from the Dice term; CE always includes background.
             Note: Background is ALWAYS excluded from the Surface term.
     """
 
@@ -27,8 +27,8 @@ class GenSurfLoss(DiceCELoss):
         """Initialize Generalized Surface Loss.
 
         Args:
-            exclude_background: If True, class 0 is excluded from Dice/CE.
-                If False (Default), Dice/CE includes background.
+            exclude_background: If True, class 0 is excluded from Dice only.
+                If False (Default), Dice includes background; CE always includes it.
                 (Surface term always excludes background).
             kwargs: Additional keyword arguments for future extensions.
         """

@@ -3,6 +3,45 @@
 All notable changes to MIST are listed here, newest first. MIST follows
 [semantic versioning](https://semver.org/) from 2.3.0 onward.
 
+## Unreleased
+
+## 3.1.1 — 2026-12-21
+
+New defaults for Dice + CE and alpha schedules, configurable loss parameters,
+distance maps in millimetres, and fixes to the experimental SDDL losses.
+
+### Added
+
+- **Loss parameters in the config.** `training.loss.params` passes keyword
+  arguments to the loss, such as `{"tau_mm": 2.0}` for the SDDL losses. Training
+  stops at startup on a name the loss doesn't accept. Switching losses with
+  `--loss` keeps `exclude_background` (except for `dice`) and clears the rest. See
+  [Loss parameters](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-parameters).
+
+### Changed
+
+- **New configs leave background out of the Dice term.** `mist_analyze` now
+  writes `training.loss.params.exclude_background: true` for Dice + CE, which
+  slightly improved tumor Dice on LiTS and KiTS. Cross entropy still includes
+  background. Existing configs behave as before.
+- **Decaying alpha schedules end at 0.3 instead of 0.** With `linear` and
+  `cosine`, Dice + CE now keeps some weight to the end of training; without it,
+  small structures were under-segmented in our tests. Configs that already store
+  `end_val` are unchanged.
+- **Distance maps are in millimetres.** `--compute-dtms` now accounts for voxel
+  spacing, which matters on anisotropic data. Existing DTMs still work; rerun
+  preprocessing with `--compute-dtms` to update them.
+
+### Fixed
+
+- MIST now requires `torch<2.16`. PyTorch 2.16 removed a function that MONAI uses,
+  so importing MIST's models failed on new installs.
+- The SDDL losses skip classes that are absent from a patch. Each one used to
+  add a constant to the loss without contributing a gradient.
+- `vessel_sddl` applied the scheduled alpha twice. Alpha now only balances the
+  clDice composite against the surface term, and the new `cldice_alpha`
+  (default 0.5) sets the mix inside the composite.
+
 ## 3.1.0 — 2026-12-13
 
 Zarr storage for preprocessed data, with automatic chunk and loader-worker
@@ -47,7 +86,7 @@ memory. Install with `pip install "mist-medical[zarr]"`.
   with a clear error when `--numpy` is given a Zarr store or `--zarr` is given
   NumPy data.
 
-### Fixes
+### Fixed
 
 - **Shifted predictions on the original image grid.** Restoring predictions
   could offset them after flips and resampling, even when the output headers
@@ -84,7 +123,7 @@ memory. Install with `pip install "mist-medical[zarr]"`.
 
 A patch release that fixes the experimental surface Dice dilation losses.
 
-### Fixes
+### Fixed
 
 - The experimental `volumetric_sddl` and `vessel_sddl` losses dilated along
   swapped X and Y axes. Results change only for data whose X and Y spacing

@@ -359,6 +359,9 @@ def build_base_config() -> dict[str, Any]:
             "foreground_prob": 0.6,
             "loss": {
                 "name": "dice_ce",
+                # New Dice+CE runs exclude background from Dice; CE keeps it.
+                # Loss constructor defaults preserve configs that omit this field.
+                "params": {"exclude_background": True},
                 "composite_loss_weighting": None,
             },
             "optimizer": "adamw",

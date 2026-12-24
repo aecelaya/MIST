@@ -7,13 +7,13 @@ original image grid. NumPy storage and existing checkpoints remain supported.
 ## Installation
 
 ```console
-pip install -U "mist-medical[zarr]==3.1.0"
+pip install -U "mist-medical[zarr]==3.1.1"
 ```
 
 We recommend Zarr: in our tests it trains as fast as NumPy and takes about 8x
 less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). It needs Python 3.11+;
 the base package still supports Python 3.10. S3 and Google Cloud Storage stores
-also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.0` Docker image includes
+also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.1` Docker image includes
 Zarr.
 
 ## Existing preprocessing and splits
@@ -66,3 +66,28 @@ fix does not require retraining or different training preprocessing. Preserve
 old outputs when comparing the change. It corrects spatial placement, while
 accuracy metrics can move in either direction. See
 [Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
+
+## Changes in 3.1.1
+
+**PyTorch.** MIST 3.1.1 requires `torch<2.16`. PyTorch 2.16 removed a function
+that MONAI uses, so new installs of 3.1.0 on Python 3.11+ can fail with
+`module 'torch.jit' has no attribute 'interface'`. Upgrading MIST fixes it.
+
+**Dice + CE.** New configs set `training.loss.params.exclude_background: true`,
+which leaves background out of the Dice term. CE always includes background, and
+validation remains foreground-only Dice. Existing configs without the field train
+as before. To try the new setting on an existing dataset, set the field in
+`config.json` and start a new training run; you don't need to rerun
+`mist_analyze` or `mist_preprocess`. See
+[Loss parameters](advanced_topics.md#loss-parameters).
+
+**SDDL losses.** The fixes to `volumetric_sddl` and `vessel_sddl` apply to
+existing configs too, so resuming a 3.1.0 run on 3.1.1 changes its loss partway
+through. Finish those runs on 3.1.0, or restart them.
+
+**Alpha schedules and distance maps.** Saved `end_val` values and existing DTMs
+keep working. New `linear` and `cosine` schedules end at 0.3 instead of 0, and
+new DTMs are in millimetres; run preprocessing again with `--compute-dtms` to
+update old ones.
+
+See the [3.1.1 changelog](changelog.md) for the full list.

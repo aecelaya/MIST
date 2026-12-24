@@ -205,6 +205,39 @@ class TestSurfaceDilationLogicForward:
         loss = logic(y_true_oh[:, 1:], y_pred_prob[:, 1:], exclude_background=True)
         assert torch.isclose(loss, torch.tensor(0.0), atol=1e-5)
 
+    def test_empty_target_class_is_excluded_from_mean(self, logic):
+        """A class absent from the target must not add a constant loss of 1."""
+        y_true_oh, y_pred_prob = _make_preprocessed_data(n_classes=3, batch_size=1, size=12)
+        # Make class 2 absent from the target (relabel it as background).
+        y_true_oh[:, 0] += y_true_oh[:, 2]
+        y_true_oh[:, 2] = 0.0
+
+        loss_all = logic(y_true_oh, y_pred_prob, exclude_background=False)
+        # Same loss as scoring class 1 alone.
+        loss_c1 = logic(y_true_oh[:, 1:2], y_pred_prob[:, 1:2], exclude_background=True)
+        assert torch.isclose(loss_all, loss_c1, atol=1e-6)
+
+    def test_all_empty_targets_give_zero_loss_with_graph(self, logic):
+        """No foreground anywhere: loss is 0 and still backpropagates (no error)."""
+        y_true_oh = torch.zeros(2, 2, 8, 8, 8)
+        logits = torch.randn(2, 2, 8, 8, 8, requires_grad=True)
+        loss = logic(y_true_oh, F.softmax(logits, dim=1), exclude_background=False)
+        assert torch.isclose(loss, torch.tensor(0.0))
+        loss.backward()
+        assert logits.grad is not None
+        assert torch.all(logits.grad == 0)
+
+    def test_empty_pairs_excluded_per_sample(self, logic):
+        """Masking is per (sample, class): a class present in one sample still counts there."""
+        y_true_oh, y_pred_prob = _make_preprocessed_data(n_classes=2, batch_size=2, size=12)
+        # Sample 1 has no foreground.
+        y_true_oh[1, 0] = 1.0
+        y_true_oh[1, 1] = 0.0
+
+        loss_batch = logic(y_true_oh, y_pred_prob, exclude_background=False)
+        loss_s0 = logic(y_true_oh[:1], y_pred_prob[:1], exclude_background=False)
+        assert torch.isclose(loss_batch, loss_s0, atol=1e-6)
+
     def test_anisotropic_dilation_matches_xyz_tensor_axes(self):
         """Dilation along tensor dims (2, 3, 4) matches spacing_xyz = (sx, sy, sz)."""
         # MIST tensors are (B, C, X, Y, Z), matching target_spacing = (sx, sy, sz).
@@ -348,9 +381,22 @@ class TestVesselSDDL:
             loss = loss_fn(y_true, y_pred, alpha=1.0)
             mock_surf.assert_not_called()
 
-        # Value must match CLDice on the same inputs.
-        reference = CLDice(iterations=2)(y_true, y_pred, alpha=1.0)
+        # Value must match CLDice at its fixed inner weighting (cldice_alpha).
+        reference = CLDice(iterations=2)(y_true, y_pred, alpha=0.5)
         assert torch.isclose(loss, reference, atol=1e-5)
+
+    @pytest.mark.parametrize("alpha", [0.0, 0.3, 0.7, 1.0])
+    def test_scheduled_alpha_not_applied_twice(self, alpha):
+        """Scheduled alpha weights only CLDice vs. surface; CLDice keeps cldice_alpha."""
+        loss_fn = VesselSDDL(sddl_spacing_xyz=ISOTROPIC, iterations=2, cldice_alpha=0.25)
+        y_true, y_pred = _make_mock_data()
+
+        cl = CLDice(iterations=2)(y_true, y_pred, alpha=0.25)
+        y_true_oh, y_pred_prob = loss_fn.preprocess(y_true, y_pred)
+        surf = loss_fn.surface_logic(y_true_oh, y_pred_prob, loss_fn.exclude_background)
+        expected = alpha * cl + (1.0 - alpha) * surf
+
+        assert torch.isclose(loss_fn(y_true, y_pred, alpha=alpha), expected, atol=1e-5)
 
     def test_alpha_zero_uses_only_surface_term(self):
         """alpha=0.0 must call the surface logic and return only that term."""

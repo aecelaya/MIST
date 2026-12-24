@@ -176,7 +176,12 @@ class SurfaceDilationLogic(nn.Module):
             exclude_background: Whether to drop channel 0 before calculation.
 
         Returns:
-            Scalar loss: 1.0 - mean(SurfaceDice).
+            Scalar loss: 1.0 - mean(SurfaceDice) over the (sample, class)
+            pairs whose target is non-empty. Pairs with an empty target are
+            left out: the score is undefined there (0/0), and counting it as
+            0 adds a constant loss of 1 with no gradient. False positives in
+            absent classes are left to the volumetric (Dice+CE) term. If no
+            pair has a non-empty target, the loss is zero.
         """
         # Strip background if preprocess() hasn't already removed it.
         # When exclude_background=False, preprocess() kept all channels, so
@@ -200,7 +205,12 @@ class SurfaceDilationLogic(nn.Module):
         union = dilated_p.sum(dim=spatial_dims) + dilated_t.sum(dim=spatial_dims)
 
         s_hat = (2.0 * overlap) / (union + self.eps)
-        return 1.0 - torch.mean(s_hat)
+
+        # 4. Average 1 - S only over (sample, class) pairs with a non-empty
+        # target. Branch-free (no host sync), and zero when none are valid.
+        valid = (y_true.sum(dim=spatial_dims) > 0).to(s_hat.dtype)
+        n_valid = valid.sum()
+        return ((1.0 - s_hat) * valid).sum() / n_valid.clamp_min(1.0)
 
 
 @register_loss(name="volumetric_sddl")
@@ -288,12 +298,16 @@ class VesselSDDL(CLDice):
     Designed for thin, tubular structures (Vessels, Ducts, Nerves).
 
     Formula:
-        Loss = alpha * (CLDice_Composite) + (1 - alpha) * SurfaceDice
+        Loss = alpha * CLDice_Composite + (1 - alpha) * SurfaceDice
 
-    Where CLDice_Composite is usually:
-        0.5 * (Dice+CE) + 0.5 * clDice (Topology)
+    Where CLDice_Composite is:
+        cldice_alpha * (Dice+CE) + (1 - cldice_alpha) * clDice (Topology)
+
+    The scheduled ``alpha`` only moves weight between the CLDice composite and
+    the surface term; the inner Dice+CE / clDice mix stays at ``cldice_alpha``.
 
     Attributes:
+        cldice_alpha: Fixed Dice+CE weight inside the CLDice composite.
         surface_logic (SurfaceDilationLogic): The helper module that handles
             the anisotropic dilation and surface overlap calculation.
     """
@@ -305,6 +319,7 @@ class VesselSDDL(CLDice):
         tau_safety_factor: float = 1.25,
         boundary_ksize: int = 3,
         eps: float = 1e-6,
+        cldice_alpha: float = 0.5,
         **kwargs,
     ):
         """Initialize Vessel SDDL.
@@ -315,10 +330,14 @@ class VesselSDDL(CLDice):
             tau_safety_factor: Multiplier if tau_mm="auto".
             boundary_ksize: Kernel size for boundary extraction.
             eps: Numerical stability constant.
+            cldice_alpha: Dice+CE weight inside the CLDice composite. The
+                scheduled alpha is not passed through to CLDice, so it is not
+                applied twice.
             **kwargs: Arguments passed to CLDice (e.g., iterations, smooth).
         """
         # 1. Initialize Parent (CLDice) normally
         super().__init__(**kwargs)
+        self.cldice_alpha = float(cldice_alpha)
 
         # 2. Instantiate Surface Logic via Composition
         self.surface_logic = SurfaceDilationLogic(
@@ -343,8 +362,9 @@ class VesselSDDL(CLDice):
         """
         alpha = kwargs.get("alpha", 0.5)
 
-        # Vessel Loss (CLDice + Dice + CE)
-        loss_cl = super().forward(y_true, y_pred, **kwargs)
+        # Vessel Loss (CLDice + Dice + CE) with its own fixed inner weighting.
+        cl_kwargs = {**kwargs, "alpha": self.cldice_alpha}
+        loss_cl = super().forward(y_true, y_pred, **cl_kwargs)
 
         if alpha >= 1.0:
             return loss_cl

@@ -1,6 +1,6 @@
 [project]
 name = "mist-medical"
-version = "3.1.0"
+version = "3.1.1"
 requires-python = ">= 3.10"
 description = "MIST is a simple and scalable end-to-end framework for medical imaging segmentation."
 readme = "README.md"
@@ -32,7 +32,9 @@ keywords = [
     "Swin UNETR"
 ]
 dependencies = [
-    "torch",
+    # torch 2.16 removed torch.jit.interface, which MONAI (through 1.6.2) uses at
+    # import. Lift the cap once MONAI supports it.
+    "torch<2.16",
     "monai",
     "simpleitk",
     "numpy",

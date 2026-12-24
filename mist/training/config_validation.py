@@ -21,6 +21,7 @@ _FREE_FORM_SECTIONS = frozenset(
         "evaluation",
         "model.params",
         "planning",
+        "training.loss.params",
         "training.loss.composite_loss_weighting",
         "inference.inferer.params",
     }

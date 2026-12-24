@@ -329,6 +329,31 @@ def test_compute_dtm_empty_mask_diagonal_distance():
     assert out.shape == (2, 2, 2, 1)
 
 
+def test_compute_dtm_measures_distances_in_mm():
+    """Distances use the voxel spacing, so a coarse axis counts its full length."""
+    arr = np.zeros((9, 9, 9), dtype=np.float32)
+    arr[4, 4, 4] = 1  # one foreground voxel at the center
+    mask = _make_sitk_image(arr, spacing=(1.0, 1.0, 3.0))
+
+    dtm = pp.compute_dtm(mask, labels=[0, 1], normalize_dtm=False)[..., 1]
+
+    # Two voxels away along x is 2 mm; two voxels away along z is 6 mm.
+    assert dtm[6, 4, 4] == pytest.approx(2.0, abs=1e-4)
+    assert dtm[4, 4, 6] == pytest.approx(6.0, abs=1e-4)
+
+
+def test_compute_dtm_empty_mask_diagonal_is_in_mm():
+    """An absent label's unnormalized DTM is the volume's physical diagonal."""
+    shape = (2, 3, 4)
+    spacing = (1.0, 2.0, 3.0)
+    mask = _make_sitk_image(np.zeros(shape, dtype=np.float32), spacing=spacing)
+
+    out = pp.compute_dtm(mask, labels=[7], normalize_dtm=False)
+
+    expected = np.sqrt(sum((n * s) ** 2 for n, s in zip(shape, spacing, strict=True)))
+    assert np.allclose(out[..., 0], expected)
+
+
 def test_preprocess_example_full_flow_no_skip_with_crop_and_dtm(monkeypatch):
     """Full flow: crop, resample, normalize, and compute DTM."""
     cfg = {
