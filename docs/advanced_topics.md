@@ -34,7 +34,7 @@ settings and calibration under `planning.data_loading`.
 
 ```json
 {
-  "mist_version": "3.1.1",
+  "mist_version": "3.1.2",
 
   "dataset_info": {
     "task": "ivygap",
@@ -1453,7 +1453,7 @@ The image has MIST with Zarr support, PyTorch 2.9.1, and cuDNN 9.15 or later, so
 mixed precision runs at full speed.
 
 Published images are available as `mistmedical/mist` on Docker Hub. `latest`
-tracks stable releases; pin a version tag (for example `3.1.1`) for
+tracks stable releases; pin a version tag (for example `3.1.2`) for
 reproducibility. Start by pulling the image:
 
 ```console

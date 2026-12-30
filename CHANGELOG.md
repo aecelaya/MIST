@@ -5,6 +5,34 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ## Unreleased
 
+## 3.1.2 — 2026-12-30
+
+Configurable internal network spatial order (`"xyz"` or `"zyx"`) and
+configurable deep supervision across supported architectures. Existing
+configurations and checkpoints keep their previous behavior.
+
+### Added
+
+- **Configurable internal spatial order.** `model.params.network_spatial_order`
+  selects `"xyz"` (default) or `"zyx"` across all built-in architectures while
+  keeping MIST's XYZ external interface. With `"zyx"`, `MISTModel.forward()`
+  transposes inputs before the encoder and restores predictions and auxiliary
+  outputs after the decoder during training, validation, and inference; the
+  model registry reverses `patch_size` and `target_spacing` internally for
+  adaptive topology and Primus positional grids. Checkpoint parameter names are
+  unchanged and no re-preprocessing is needed. `--pretrained-config` validates
+  that source and target spatial orders match, and non-default values appear in
+  the training summary. See
+  [Internal spatial order](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#internal-spatial-order).
+- **Configurable deep supervision.** `model.params.use_deep_supervision`
+  defaults to `true` and can be set to `false` in `config.json` to train using
+  only the full-resolution prediction across all nnU-Net, ResEnc, MedNeXt,
+  FMG-Net, and W-Net variants (including pocket models and aliases). Patch and
+  batch memory planning account for it, config validation checks `model.params`
+  values and close-match typos, and the training summary reports when deep
+  supervision is off. See
+  [Deep supervision](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#deep-supervision).
+
 ## 3.1.1 — 2026-12-21
 
 New defaults for Dice + CE and alpha schedules, configurable loss parameters,
