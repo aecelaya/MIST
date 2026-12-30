@@ -122,6 +122,16 @@ def validate_encoder_compatibility(
         )
         return  # No point checking further if architectures differ.
 
+    source_order = (source_config["model"].get("params") or {}).get("network_spatial_order", "xyz")
+    target_order = (target_config["model"].get("params") or {}).get("network_spatial_order", "xyz")
+    if source_order != target_order:
+        _fail(
+            f"network_spatial_order mismatch: source '{source_order}' vs target "
+            f"'{target_order}'. Encoder weights trained in '{source_order}' "
+            f"order should not be loaded into a '{target_order}' network "
+            "because 3D filters and positional grids are axis-ordered."
+        )
+
     # For adaptive architectures the encoder depth and filter counts are
     # derived from patch_size and target_spacing; both must match.
     if source_arch in _ADAPTIVE_ARCHITECTURES:

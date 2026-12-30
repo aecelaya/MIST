@@ -574,3 +574,15 @@ def test_inference_batch_survives_an_estimate_failure():
         warnings.simplefilter("always")
         result = pp.inference_batch_size(config, "cuda:0")
     assert result == constants.MAX_INFERENCE_BATCH_SIZE
+
+
+def test_estimate_network_respects_disabled_deep_supervision():
+    """Disabling deep supervision removes auxiliary heads from the estimate."""
+    with_ds = pp.estimate_network(
+        "mednext-small", 1, 3, [32, 32, 32], [1.0, 1.0, 1.0], use_deep_supervision=True
+    )
+    without_ds = pp.estimate_network(
+        "mednext-small", 1, 3, [32, 32, 32], [1.0, 1.0, 1.0], use_deep_supervision=False
+    )
+    assert without_ds.parameters < with_ds.parameters
+    assert without_ds.activations < with_ds.activations

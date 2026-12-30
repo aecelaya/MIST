@@ -1,7 +1,7 @@
 """Create variants of nnUNet model."""
 
 # MIST imports.
-from mist.models.model_registry import register_model
+from mist.models.model_registry import get_deep_supervision, register_model
 from mist.models.nnunet.mist_nnunet import NNUNet
 from mist.models.nnunet.mist_plain_nnunet import PlainNNUNet
 
@@ -28,7 +28,7 @@ def _create_nnunet_base(use_pocket_model: bool, **kwargs) -> NNUNet:
         patch_size=kwargs["patch_size"],
         target_spacing=kwargs["target_spacing"],
         use_residual_blocks=True,
-        use_deep_supervision=True,
+        use_deep_supervision=get_deep_supervision(kwargs),
         use_pocket_model=use_pocket_model,
     )
 
@@ -54,7 +54,7 @@ def _create_nnunet_plain_base(use_pocket_model: bool, **kwargs) -> PlainNNUNet:
         out_channels=kwargs["out_channels"],
         patch_size=kwargs["patch_size"],
         target_spacing=kwargs["target_spacing"],
-        use_deep_supervision=True,
+        use_deep_supervision=get_deep_supervision(kwargs),
         use_pocket_model=use_pocket_model,
     )
 

@@ -1,7 +1,7 @@
 """Create variants of MGNet models."""
 
 from mist.models.mgnets.mist_mgnets import MGNet
-from mist.models.model_registry import register_model
+from mist.models.model_registry import get_deep_supervision, register_model
 
 
 def create_mgnet(variant: str, **kwargs) -> MGNet:
@@ -38,7 +38,7 @@ def create_mgnet(variant: str, **kwargs) -> MGNet:
         "patch_size": kwargs["patch_size"],
         "target_spacing": kwargs["target_spacing"],
         "use_residual_blocks": True,
-        "use_deep_supervision": True,
+        "use_deep_supervision": get_deep_supervision(kwargs),
     }
 
     variant = variant.lower()

@@ -34,7 +34,7 @@ settings and calibration under `planning.data_loading`.
 
 ```json
 {
-  "mist_version": "3.1.1",
+  "mist_version": "3.1.2",
 
   "dataset_info": {
     "task": "ivygap",
@@ -77,7 +77,9 @@ settings and calibration under `planning.data_loading`.
     "architecture": "nnunet-plain",
     "params": {
       "in_channels": 4,
-      "out_channels": 4
+      "out_channels": 4,
+      "use_deep_supervision": true,
+      "network_spatial_order": "xyz"
     }
   },
 
@@ -198,7 +200,7 @@ controls a different part of the MIST pipeline:
 | `dataset_info`   | Metadata about the dataset, including task name, modality, image inputs, and label values.                                                                                                                                                                                                                                                            |
 | `spatial_config` | Single source of truth for `patch_size` and `target_spacing`, shared across preprocessing, model construction, and inference.                                                                                                                                                                                                                         |
 | `preprocessing`  | Defines how raw images are resampled, cropped, and normalized before training.                                                                                                                                                                                                                                                                        |
-| `model`          | Specifies the model architecture and its hyperparameters (`in_channels`, `out_channels`, and any architecture-specific params such as `kernel_size` for MedNeXt).                                                                                                                                                                                     |
+| `model`          | Specifies the model architecture and its parameters (`in_channels`, `out_channels`, `use_deep_supervision`, `network_spatial_order`, and architecture-specific params such as `kernel_size` for MedNeXt).                                                                                                                                             |
 | `training`       | Controls training loop, cross-validation folds, loss function, optimizer, precision, augmentation, and hardware.                                                                                                                                                                                                                                     |
 | `planning`       | Records patch/batch/precision planning, storage measurements from preprocessing, and runtime loader calibration. See [Training on a different GPU later](#training-on-a-different-gpu-later).                                                                                                                                                                                        |
 | `inference`      | Sliding-window parameters, ensembling, and test-time augmentation. See [Inference settings](#inference-settings).                                                                                                                                                                                                                                    |
@@ -335,6 +337,63 @@ and _fixed_ topology:
 
 
 ## Network architectures
+
+### Internal spatial order
+
+`model.params.network_spatial_order` selects the spatial order used inside the
+network: `"xyz"` (default) or `"zyx"`. MIST's images, labels, and predictions
+retain their XYZ interface. With `"zyx"`, the model transposes inputs before the
+encoder and restores predictions and auxiliary outputs to XYZ after the
+decoder, during training, validation, and inference.
+
+All built-in architectures support this option. `spatial_config.patch_size`
+and `spatial_config.target_spacing` remain XYZ values in the config; the
+registry reverses them internally when constructing a ZYX network, including
+adaptive topology and transformer positional grids. Encoder weights are loaded
+without transposing their kernels. Checkpoint parameter names are unchanged.
+
+For nnFoundation weights trained with nnU-Net's ZYX convention, use:
+
+```json
+"model": {
+  "architecture": "resenc",
+  "params": {
+    "in_channels": 1,
+    "out_channels": 5,
+    "use_deep_supervision": false,
+    "network_spatial_order": "zyx"
+  }
+}
+```
+
+Choose the order used to train the pretrained checkpoint. Existing configs
+without this key use `"xyz"`. Keep the saved setting with the weights for
+inference and resume: changing it changes how filters act on anatomical axes.
+This option does not require preprocessing again.
+
+### Deep supervision
+
+Models that support deep supervision enable it by default. To train using only
+the full-resolution prediction, set `model.params.use_deep_supervision` to
+`false` in `config.json`:
+
+```json
+"model": {
+  "architecture": "resenc",
+  "params": {
+    "in_channels": 1,
+    "out_channels": 5,
+    "use_deep_supervision": false
+  }
+}
+```
+
+This option applies to all nnU-Net, ResEnc, MedNeXt, FMG-Net, and W-Net variants,
+including pocket models and aliases. Omitting the option is equivalent to
+`true`. Use JSON booleans, not strings. Models without deep supervision, such
+as Primus and SwinUNETR, retain their existing behavior. Keep the saved model
+config with its weights for inference and resume; changing the option can
+change auxiliary head state-dict keys in some architectures.
 
 All MIST models are **3D-only**. For highly anisotropic data (e.g., thick-slice
 CT), MIST uses a thin patch along the coarse axis (e.g., `256 256 5`) rather than
@@ -495,7 +554,8 @@ exposed as a CLI flag. For example, to use a kernel size of 5 with MedNeXt base:
 FMG-Net and W-Net are **multigrid architectures** where representational
 capacity comes from the network topology rather than channel widening. Both
 always use the **pocket paradigm** (constant 32 filters at every depth level)
-and always have residual blocks and deep supervision enabled.
+and always have residual blocks. Deep supervision is enabled by default and
+can be disabled with `model.params.use_deep_supervision`.
 
 The two variants differ in their traversal schedule:
 
@@ -518,7 +578,8 @@ and add an import to `mist/models/__init__.py`.
 **Step 1 — Implement the model class.**
 
 Create a file `mist/models/mymodel/mist_mymodel.py`. The class must be a
-`torch.nn.Module`. In training mode, `forward` should return a dict with a
+`MISTModel` subclass. Implement `forward_network` to support the shared spatial
+order conversion. In training mode, it should return a dict with a
 `"prediction"` key (and optionally a `"deep_supervision"` list). In eval mode,
 return the logit tensor directly.
 
@@ -533,14 +594,19 @@ return the logit tensor directly.
 # mist/models/mymodel/mist_mymodel.py
 import torch
 import torch.nn as nn
+from collections import OrderedDict
+from mist.models.base_model import MISTModel
 
 
-class MyModel(nn.Module):
+class MyModel(MISTModel):
     def __init__(self, in_channels: int, out_channels: int, **kwargs):
         super().__init__()
         self.net = nn.Conv3d(in_channels, out_channels, kernel_size=1)
 
-    def forward(self, x: torch.Tensor):
+    def get_encoder_state_dict(self) -> OrderedDict:
+        return OrderedDict(self.state_dict())
+
+    def forward_network(self, x: torch.Tensor):
         output = self.net(x)  # Raw logits — no softmax here.
         if self.training:
             return {"prediction": output}
@@ -1232,9 +1298,10 @@ loading weights. If the input channels differ between source and target, the
 !!! note
 
     `--pretrained-config` is optional but recommended. When given, MIST uses
-    it to verify that the source and target architectures are compatible
-    before loading any weights. Without it, MIST warns, skips that check, and
-    loads whatever encoder weights match; it still raises an error if none do.
+    it to verify that the source and target architectures and
+    `network_spatial_order` are compatible before loading any weights. Without
+    it, MIST warns, skips that check, and loads whatever encoder weights match;
+    it still raises an error if none do.
 
 !!! tip
 
@@ -1267,16 +1334,20 @@ mist_train --numpy /path/to/preprocessed/data \
 
 Both models were pretrained on single-channel `192 × 192 × 192` patches of
 z-score normalized volumes at their native resolution (no resampling; the median
-spacing of the pretraining data is 1 mm isotropic). Resampling to 1 mm isotropic
-and using a patch of at least 128 voxels per axis gives `resenc` the same six
-stages and kernel shapes as nnFoundationCNN, so the whole encoder transfers. A
-different patch size or spacing still works for `resenc`: each stage's parameter
-shapes do not depend on the patch size, so every stage the two networks share
-transfers exactly. A patch smaller than 128 voxels per axis has fewer than six
-stages, so the deepest pretrained stage is unused, and anisotropic spacing can
-change some kernels, which keep their random initialization. If you write a
-`--pretrained-config` for such a checkpoint, a patch size or spacing mismatch
-produces a warning rather than an error for `resenc`.
+spacing of the pretraining data is 1 mm isotropic) using nnU-Net's ZYX axis
+convention. Set `"network_spatial_order": "zyx"` under `model.params` in
+`config.json` so the network runs in the same spatial order as the pretrained
+weights (see [Internal spatial order](#internal-spatial-order)). Resampling to
+1 mm isotropic and using a patch of at least 128 voxels per axis gives `resenc`
+the same six stages and kernel shapes as nnFoundationCNN, so the whole encoder
+transfers. A different patch size or spacing still works for `resenc`: each
+stage's parameter shapes do not depend on the patch size, so every stage the
+two networks share transfers exactly. A patch smaller than 128 voxels per axis
+has fewer than six stages, so the deepest pretrained stage is unused, and
+anisotropic spacing can change some kernels, which keep their random
+initialization. If you write a `--pretrained-config` for such a checkpoint, a
+patch size or spacing mismatch produces a warning rather than an error for
+`resenc`.
 
 Likewise, [nnFoundationViT](https://huggingface.co/MIC-DKFZ/nnFoundationViT), a
 40-layer transformer encoder (PrimusX), loads in full into `primus-x`. Loading
@@ -1382,7 +1453,7 @@ The image has MIST with Zarr support, PyTorch 2.9.1, and cuDNN 9.15 or later, so
 mixed precision runs at full speed.
 
 Published images are available as `mistmedical/mist` on Docker Hub. `latest`
-tracks stable releases; pin a version tag (for example `3.1.1`) for
+tracks stable releases; pin a version tag (for example `3.1.2`) for
 reproducibility. Start by pulling the image:
 
 ```console

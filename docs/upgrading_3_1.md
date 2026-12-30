@@ -7,13 +7,13 @@ original image grid. NumPy storage and existing checkpoints remain supported.
 ## Installation
 
 ```console
-pip install -U "mist-medical[zarr]==3.1.1"
+pip install -U "mist-medical[zarr]==3.1.2"
 ```
 
 We recommend Zarr: in our tests it trains as fast as NumPy and takes about 8x
 less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). It needs Python 3.11+;
 the base package still supports Python 3.10. S3 and Google Cloud Storage stores
-also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.1` Docker image includes
+also need `s3fs` or `gcsfs`. The `mistmedical/mist:3.1.2` Docker image includes
 Zarr.
 
 ## Existing preprocessing and splits
@@ -67,6 +67,19 @@ old outputs when comparing the change. It corrects spatial placement, while
 accuracy metrics can move in either direction. See
 [Restoring predictions](advanced_topics.md#restoring-predictions-to-the-original-image-space).
 
+## Changes in 3.1.2
+
+**Internal spatial order.** Set `model.params.network_spatial_order` to `"zyx"`
+in `config.json` when using pretrained weights trained with nnU-Net's ZYX
+convention (such as nnFoundationCNN or nnFoundationViT). Existing configs without
+the key keep `"xyz"`, and no re-preprocessing is needed. See
+[Internal spatial order](advanced_topics.md#internal-spatial-order).
+
+**Deep supervision.** Set `model.params.use_deep_supervision` to `false` in
+`config.json` to train without auxiliary deep-supervision heads on supported
+architectures. Existing configs without the key keep deep supervision enabled.
+See [Deep supervision](advanced_topics.md#deep-supervision).
+
 ## Changes in 3.1.1
 
 **PyTorch.** MIST 3.1.1 requires `torch<2.16`. PyTorch 2.16 removed a function
@@ -90,4 +103,4 @@ keep working. New `linear` and `cosine` schedules end at 0.3 instead of 0, and
 new DTMs are in millimetres; run preprocessing again with `--compute-dtms` to
 update old ones.
 
-See the [3.1.1 changelog](changelog.md) for the full list.
+See the [3.1.2 changelog](changelog.md) for the full list.

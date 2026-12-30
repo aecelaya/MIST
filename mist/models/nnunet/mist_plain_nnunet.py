@@ -152,7 +152,7 @@ class PlainNNUNet(MISTModel):
         """Return the encoder weights."""
         return OrderedDict({k: v for k, v in self.state_dict().items() if k.startswith("encoder.")})
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict:
         """Forward pass.
 
         Returns:
