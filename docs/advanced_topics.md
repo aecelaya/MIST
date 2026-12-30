@@ -605,24 +605,31 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     validated against a published benchmark and the API is subject to change.
     Use `dice_ce` as a baseline before trying these.
 
-    **What they do.** Both losses add a surface term that rewards what
-    Normalized Surface Dice measures: a predicted surface within a physical
-    tolerance `tau_mm` of the true one. The term dilates the ground-truth
+    **What they do.** Both losses add a target-band surrogate inspired by
+    Normalized Surface Dice (NSD). They do not directly compare predicted and
+    ground-truth surface sets as NSD does. The term dilates the ground-truth
     surface into a tolerance band, an ellipsoid of radius `tau_mm` in
     millimetres, and splits each foreground class in two:
 
     - **Inside the band:** Dice between prediction and ground truth, which
-      places the surface.
+      encourages agreement near the target surface.
     - **Beyond the band:** mean binary cross entropy, weighted by
       `far_weight` (default 1), which penalizes stray false positives and
       missed regions more than `tau_mm` from the surface. This includes false
       positives in a class absent from the patch.
 
-    The band comes from the ground truth alone, so every voxel's gradient
-    pushes it toward its true class and stays strong for confident errors.
+    The target surface uses 3×3×3 (26-neighbour) morphology; patch edges are
+    not treated as surfaces. The far-field BCE is computed in float32 with
+    `BCEWithLogits` on each foreground class's logit minus `logsumexp` of the
+    remaining logits. This preserves far-field correction on saturated false
+    positives without clamping probabilities. Band Dice can still saturate on
+    confident errors inside the band, and multiclass softmax coupling prevents
+    a general corrective-gradient guarantee for the surface term alone. The
+    composites retain uniform CE in their region term to correct these errors.
 
-    - `volumetric_sddl` — Dice+CE + the surface term. Intended for solid
-      organs and tumours.
+    - `volumetric_sddl` — `alpha * 0.5 * (Dice + CE) + (1-alpha) * surface`.
+      Intended for solid organs and tumours. At alpha 0.5 the coefficients are
+      0.25 Dice, 0.25 CE, and 0.5 surface.
     - `vessel_sddl` — clDice + the surface term. Intended for thin,
       branching structures such as vessels or airways.
 
@@ -633,8 +640,11 @@ MIST's default loss is Dice with cross entropy (`dice_ce`). Choose another with
     safety factor, with `training.loss.params`, for example
     `{"tau_mm": 2.0}` or `{"tau_safety_factor": 1.5}` (see
     [Loss parameters](#loss-parameters)). On anisotropic data the automatic
-    tolerance follows the coarse axis, so in-plane errors smaller than it
-    get no surface gradient; at spacing (0.8, 0.8, 3) mm it is 3.75 mm.
+    tolerance follows the coarse axis; at spacing (0.8, 0.8, 3) mm it is
+    3.75 mm. Voxels inside this band receive the band Dice gradient rather
+    than far-field BCE. For comparisons at a fixed evaluation tolerance,
+    specify `tau_mm` in millimetres explicitly and report it with the NSD
+    results; changing spacing with `"auto"` also changes the physical tolerance.
 
     **DTMs.** Neither SDDL variant uses precomputed DTMs — the band is
     computed from the ground truth during training. The `--compute-dtms` flag
@@ -660,7 +670,7 @@ their constructor defaults when a parameter is omitted:
 ```json
 "loss": {
   "name": "volumetric_sddl",
-  "params": { "tau_mm": 2.0 },
+  "params": { "tau_mm": 2.0, "exclude_background": true },
   "composite_loss_weighting": null
 }
 ```

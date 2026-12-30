@@ -1,9 +1,8 @@
 """Surface Dice Dilation Losses (Volumetric & Vessel variants).
 
-The surface term rewards what Normalized Surface Dice (NSD) measures: a
-predicted surface within a physical tolerance ``tau_mm`` of the true one. It
-dilates the *target* surface into a tolerance band and splits the volume in
-two:
+The surface term is a target-band surrogate inspired by Normalized Surface
+Dice (NSD). It dilates the *target* surface into a physical tolerance band
+and splits the volume in two:
 
     B = dilate_tau(boundary(T))       (band: within tau of the target surface)
     F = everything else               (far: more than tau from it)
@@ -13,19 +12,20 @@ two:
     BandDice = 1 - 2 * sum_B(p * t) / (sum_B(p) + sum_B(t))
     FarBCE   = mean over F of BCE(p, t)
 
-per foreground class and sample. BandDice places the surface inside the band.
-FarBCE penalizes the errors NSD counts as misses: stray false positives and
-missed regions more than tau from the surface, including false positives in a
-class absent from the patch.
+per foreground class and sample. BandDice encourages agreement inside the
+band; FarBCE penalizes stray false positives and missed regions beyond it,
+including false positives in a class absent from the patch. This does not
+directly compare the predicted and target surface sets as NSD does.
 
 The band is computed from the target only, with no gradient through it, and
 the dilation uses an ellipsoid of radius ``tau_mm`` in millimetres, so the
-tolerance is the same physical distance along every axis. Every voxel's
-gradient is then close to ``p - t``: it never points the wrong way and does
-not vanish for confidently wrong voxels. An earlier version took the Dice of
-dilated soft boundaries of the prediction, ``p - erode(p)``; its min/max
-pooling sent part of the gradient the wrong way and saturated on confident
-errors.
+tolerance is the same physical distance along every axis. FarBCE is evaluated
+in float32 from class-vs-rest logits with BCEWithLogits, preserving its
+corrective gradient on saturated false positives. BandDice can still saturate
+on confident errors inside the band. The composites retain a Dice+CE region
+term, whose uniform CE supplies correction there. In multiclass problems,
+softmax coupling prevents a per-voxel corrective-gradient guarantee for the
+surface term alone.
 
 The module provides two variants:
 1. VolumetricSDDL: For blob-like structures (tumors, organs).
@@ -48,7 +48,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from mist.loss_functions.loss_registry import register_loss
-from mist.loss_functions.loss_utils import get_one_hot, log1mexp
+from mist.loss_functions.loss_utils import get_one_hot
 from mist.loss_functions.losses.cl_dice import CLDice
 from mist.loss_functions.losses.dice_cross_entropy import DiceCELoss
 
@@ -138,8 +138,8 @@ class SurfaceBandLogic(nn.Module):
     def tolerance_band(self, y_onehot: torch.Tensor) -> torch.Tensor:
         """Voxels within tau_mm of the target surface, per class.
 
-        The surface is the set of voxels with a 6-neighbour of the other side
-        (both sides of the interface). Patch edges are not surfaces.
+        The surface uses a 3x3x3 (26-neighbour) morphological neighbourhood,
+        including both sides of the interface. Patch edges are not surfaces.
 
         Args:
             y_onehot: One-hot target (B, C, X, Y, Z).
@@ -172,8 +172,8 @@ class SurfaceBandLogic(nn.Module):
         """
         n_classes = y_pred.shape[1]
         y = get_one_hot(y_true, n_classes)[:, 1:]
-        log_p = F.log_softmax(y_pred.float(), dim=1)[:, 1:]
-        p = log_p.exp()
+        logits = y_pred.float()
+        p = F.softmax(logits, dim=1)[:, 1:]
 
         band = self.tolerance_band(y)
         far = 1.0 - band
@@ -186,8 +186,14 @@ class SurfaceBandLogic(nn.Module):
         band_dice = 1.0 - 2.0 * inter / (denom + self.eps)
         band_loss = (band_dice * valid).sum() / valid.sum().clamp_min(1.0)
 
-        # Mean binary cross-entropy beyond the band.
-        bce = -(y * log_p + (1.0 - y) * log1mexp(log_p))
+        # sigmoid(z_c - logsumexp(z_rest)) equals the class softmax probability.
+        # BCEWithLogits avoids rounding/clamping log(1 - p) on saturated errors.
+        terms = []
+        for c in range(1, n_classes):
+            rest = torch.cat((logits[:, :c], logits[:, c + 1 :]), dim=1)
+            margin = logits[:, c] - torch.logsumexp(rest, dim=1)
+            terms.append(F.binary_cross_entropy_with_logits(margin, y[:, c - 1], reduction="none"))
+        bce = torch.stack(terms, dim=1)
         far_loss = torch.sum(far * bce, dim=dims) / far.sum(dim=dims).clamp_min(1.0)
 
         return band_loss + self.far_weight * far_loss.mean()
@@ -200,7 +206,7 @@ class VolumetricSDDL(DiceCELoss):
     Designed for solid organs and tumors (Liver, Kidney, HCC).
 
     Formula:
-        Loss = alpha * (Dice + CE) + (1 - alpha) * L_surf
+        Loss = alpha * 0.5 * (Dice + CE) + (1 - alpha) * L_surf
 
     Attributes:
         surface_logic (SurfaceBandLogic): Computes the surface term.

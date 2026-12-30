@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 from mist.loss_functions.loss_registry import get_loss
 from mist.loss_functions.losses.cl_dice import CLDice
@@ -177,8 +178,8 @@ class TestSurfaceBandLogicForward:
         loss = _make_logic()(mask[None, None], _logits_from_mask(mask, conf=12.0))
         assert loss < 1e-3
 
-    def test_no_gradient_points_the_wrong_way(self):
-        """Every misclassified voxel is pushed toward its target class."""
+    def test_binary_shifted_sphere_gradients_are_corrective(self):
+        """The binary shifted-sphere example has corrective error gradients."""
         target = _sphere((8, 8, 8), 4)
         pred = _sphere((10, 8, 8), 4)
         g = _fg_margin_grad(_make_logic(), target[None, None], _logits_from_mask(pred))
@@ -191,12 +192,71 @@ class TestSurfaceBandLogicForward:
         """A confidently wrong voxel far from the target keeps its gradient."""
         target = _sphere((8, 8, 8), 3)
         grads = []
-        for logit in (4.6, 6.9):  # p ~ 0.99 and ~ 0.999
+        for logit in (4.6, 6.9, 18.0, 30.0, 60.0):
             x = _logits_from_mask(target, conf=8.0)
             x[0, 1, 0, 0, 0] = logit
             grads.append(_fg_margin_grad(_make_logic(), target[None, None], x)[0, 0, 0])
         assert grads[0] > 0 and grads[1] > 0
         assert grads[1] / grads[0] > 0.9
+        assert all(g > 0.9 * grads[0] for g in grads[2:])
+
+    @pytest.mark.parametrize("n_classes", [2, 3])
+    def test_matches_probability_reference_at_moderate_logits(self, n_classes):
+        """Stable evaluation preserves the mathematical loss and full gradient."""
+        torch.manual_seed(31)
+        target = _sphere((8, 8, 8), 3)[None, None].long()
+        logits = torch.randn(1, n_classes, 16, 16, 16, requires_grad=True)
+        reference_logits = logits.detach().clone().requires_grad_()
+        logic = _make_logic()
+        actual = logic(target, logits)
+
+        y = F.one_hot(target[:, 0], n_classes).movedim(-1, 1).float()[:, 1:]
+        p = reference_logits.softmax(dim=1)[:, 1:]
+        band = logic.tolerance_band(y)
+        far = 1 - band
+        dims = (2, 3, 4)
+        valid = (band.sum(dim=dims) > 0).float()
+        dice = 1 - 2 * (band * p * y).sum(dim=dims) / (
+            (band * p).sum(dim=dims) + (band * y).sum(dim=dims) + logic.eps)
+        band_loss = (dice * valid).sum() / valid.sum().clamp_min(1)
+        bce = F.binary_cross_entropy(p, y, reduction="none")
+        far_loss = (far * bce).sum(dim=dims) / far.sum(dim=dims).clamp_min(1)
+        expected = band_loss + logic.far_weight * far_loss.mean()
+        actual_grad = torch.autograd.grad(actual, logits)[0]
+        expected_grad = torch.autograd.grad(expected, reference_logits)[0]
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=2e-4, atol=2e-8)
+
+    @pytest.mark.parametrize("n_classes", [2, 3])
+    @pytest.mark.parametrize("target_class", [0, 1])
+    @pytest.mark.parametrize("error_margin", [18.0, 30.0, 60.0])
+    def test_extreme_far_errors_match_analytical_gradients(
+        self, n_classes, target_class, error_margin
+    ):
+        """Uniform targets have no band, so exact BCE gradients are known."""
+        size = 4
+        target = torch.full((1, 1, size, size, size), target_class)
+        point_logits = torch.zeros(n_classes, dtype=torch.float64)
+        point_logits[1] = error_margin if target_class == 0 else -error_margin
+        logits = point_logits.float()[None, :, None, None, None].expand(
+            1, n_classes, size, size, size
+        ).clone().requires_grad_()
+        loss = _make_logic()(target, logits)
+        grad = torch.autograd.grad(loss, logits)[0]
+        assert torch.isfinite(loss) and torch.isfinite(grad).all()
+
+        expected = torch.zeros(n_classes, dtype=torch.float64)
+        for c in range(1, n_classes):
+            others = [k for k in range(n_classes) if k != c]
+            rest = point_logits[others]
+            margin = point_logits[c] - torch.logsumexp(rest, dim=0)
+            delta = torch.sigmoid(margin) - float(target_class == c)
+            expected[c] += delta
+            expected[others] -= delta * rest.softmax(dim=0)
+        expected /= (n_classes - 1) * size**3
+        torch.testing.assert_close(grad[0, :, 0, 0, 0].double(), expected, rtol=2e-5, atol=2e-9)
+        direction = grad[0, 1, 0, 0, 0] - grad[0, 0, 0, 0, 0]
+        assert direction * (1 if target_class == 0 else -1) > 1e-3
 
     def test_false_positives_in_an_absent_class_are_penalized(self):
         y_true = torch.zeros(1, 1, 8, 8, 8)
@@ -301,6 +361,22 @@ class TestVolumetricSDDL:
         loss_fn = VolumetricSDDL(sddl_spacing_xyz=ANISOTROPIC)
         y_true, y_pred = _make_mock_data()
         assert torch.isfinite(loss_fn(y_true, y_pred))
+
+    @pytest.mark.parametrize("is_false_negative", [False, True])
+    def test_region_ce_corrects_saturated_errors_inside_band(self, is_false_negative):
+        """Band Dice saturation is separate from the far-field numerical fix."""
+        target = _sphere((8, 8, 8), 4)
+        position = (11, 8, 8) if is_false_negative else (13, 8, 8)
+        loss_fn = VolumetricSDDL(sddl_spacing_xyz=ISOTROPIC, exclude_background=True)
+        band = loss_fn.surface_logic.tolerance_band(target[None, None])
+        assert band[(0, 0, *position)] == 1
+        logits = _logits_from_mask(target, conf=8)
+        logits[(0, 1, *position)] = -30 if is_false_negative else 30
+        sign = -1 if is_false_negative else 1
+        surface = _fg_margin_grad(loss_fn.surface_logic, target[None, None], logits)[position]
+        composite = _fg_margin_grad(loss_fn, target[None, None], logits)[position]
+        assert surface.abs() < 1e-10
+        assert sign * composite > 1e-5
 
     def test_explicit_tau_mm(self):
         loss_fn = VolumetricSDDL(sddl_spacing_xyz=ISOTROPIC, tau_mm=2.0)

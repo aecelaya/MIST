@@ -7,13 +7,18 @@ All notable changes to MIST are listed here, newest first. MIST follows
 
 ### Experimental reformulated SDDL branch
 
+- **Stable far-field BCE for both SDDL variants.** Evaluate foreground
+  class-vs-rest BCE directly from logits in float32, preserving gradients on
+  saturated false positives without the `log(1-p)` clamp. The target band,
+  reductions, and composite weights are unchanged. Document the 26-neighbour
+  morphology, distinguish the surrogate from NSD, and clarify that in-band
+  Dice and multiclass coupling do not guarantee corrective gradients.
 - **New surface term for `volumetric_sddl` and `vessel_sddl`.** It now takes
   Dice inside a tolerance band of `tau_mm` around the ground-truth surface and
   mean cross entropy beyond it, instead of the Dice of dilated soft boundaries
-  of the prediction. The old term pushed 5–10% of its gradient the wrong way
-  and lost its gradient on confident errors; the new one does neither, also
-  penalizes false positives in absent classes, and runs about 20% faster in
-  small CPU tests. The band is an ellipsoid in millimetres. `boundary_ksize`
+  of the prediction. The target-only band avoids gradients through the
+  prediction's min/max morphology and penalizes false positives in absent
+  classes. The band is an ellipsoid in millimetres. `boundary_ksize`
   is gone; `far_weight` (default 1) weights the term beyond the band. See
   [Loss functions](https://mist-medical.readthedocs.io/en/latest/advanced_topics/#loss-functions).
 
