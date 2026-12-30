@@ -336,6 +336,41 @@ and _fixed_ topology:
 
 ## Network architectures
 
+### Internal spatial order
+
+`model.params.network_spatial_order` selects the spatial order used inside the
+network: `"xyz"` (default) or `"zyx"`. MIST's images, labels, and predictions
+retain their XYZ interface. With `"zyx"`, the model transposes inputs before the
+encoder and restores predictions and auxiliary outputs to XYZ after the
+decoder, during training, validation, and inference.
+
+All built-in architectures support this option. `spatial_config.patch_size`
+and `spatial_config.target_spacing` remain XYZ values in the config; the
+registry reverses them internally when constructing a ZYX network, including
+adaptive topology and transformer positional grids. Encoder weights are loaded
+without transposing their kernels. Checkpoint parameter names are unchanged.
+
+For nnFoundation weights trained with nnU-Net's ZYX convention, use:
+
+```json
+"model": {
+  "architecture": "resenc",
+  "params": {
+    "in_channels": 1,
+    "out_channels": 5,
+    "use_deep_supervision": false,
+    "network_spatial_order": "zyx"
+  }
+}
+```
+
+Choose the order used to train the pretrained checkpoint. Existing configs
+without this key use `"xyz"`. Keep the saved setting with the weights for
+inference and resume: changing it changes how filters act on anatomical axes.
+This option does not require preprocessing again.
+
+### Deep supervision
+
 Models that support deep supervision enable it by default. To train using only
 the full-resolution prediction, set `model.params.use_deep_supervision` to
 `false` in `config.json`:
@@ -541,7 +576,8 @@ and add an import to `mist/models/__init__.py`.
 **Step 1 — Implement the model class.**
 
 Create a file `mist/models/mymodel/mist_mymodel.py`. The class must be a
-`torch.nn.Module`. In training mode, `forward` should return a dict with a
+`MISTModel` subclass. Implement `forward_network` to support the shared spatial
+order conversion. In training mode, it should return a dict with a
 `"prediction"` key (and optionally a `"deep_supervision"` list). In eval mode,
 return the logit tensor directly.
 
@@ -556,14 +592,19 @@ return the logit tensor directly.
 # mist/models/mymodel/mist_mymodel.py
 import torch
 import torch.nn as nn
+from collections import OrderedDict
+from mist.models.base_model import MISTModel
 
 
-class MyModel(nn.Module):
+class MyModel(MISTModel):
     def __init__(self, in_channels: int, out_channels: int, **kwargs):
         super().__init__()
         self.net = nn.Conv3d(in_channels, out_channels, kernel_size=1)
 
-    def forward(self, x: torch.Tensor):
+    def get_encoder_state_dict(self) -> OrderedDict:
+        return OrderedDict(self.state_dict())
+
+    def forward_network(self, x: torch.Tensor):
         output = self.net(x)  # Raw logits — no softmax here.
         if self.training:
             return {"prediction": output}

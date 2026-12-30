@@ -335,6 +335,7 @@ def build_base_config() -> dict[str, Any]:
                 "in_channels": None,
                 "out_channels": None,
                 "use_deep_supervision": True,
+                "network_spatial_order": "xyz",
             },
         },
         "training": {
