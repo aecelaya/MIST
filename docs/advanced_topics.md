@@ -77,7 +77,9 @@ settings and calibration under `planning.data_loading`.
     "architecture": "nnunet-plain",
     "params": {
       "in_channels": 4,
-      "out_channels": 4
+      "out_channels": 4,
+      "use_deep_supervision": true,
+      "network_spatial_order": "xyz"
     }
   },
 
@@ -198,7 +200,7 @@ controls a different part of the MIST pipeline:
 | `dataset_info`   | Metadata about the dataset, including task name, modality, image inputs, and label values.                                                                                                                                                                                                                                                            |
 | `spatial_config` | Single source of truth for `patch_size` and `target_spacing`, shared across preprocessing, model construction, and inference.                                                                                                                                                                                                                         |
 | `preprocessing`  | Defines how raw images are resampled, cropped, and normalized before training.                                                                                                                                                                                                                                                                        |
-| `model`          | Specifies the model architecture and its hyperparameters (`in_channels`, `out_channels`, and any architecture-specific params such as `kernel_size` for MedNeXt).                                                                                                                                                                                     |
+| `model`          | Specifies the model architecture and its parameters (`in_channels`, `out_channels`, `use_deep_supervision`, `network_spatial_order`, and architecture-specific params such as `kernel_size` for MedNeXt).                                                                                                                                             |
 | `training`       | Controls training loop, cross-validation folds, loss function, optimizer, precision, augmentation, and hardware.                                                                                                                                                                                                                                     |
 | `planning`       | Records patch/batch/precision planning, storage measurements from preprocessing, and runtime loader calibration. See [Training on a different GPU later](#training-on-a-different-gpu-later).                                                                                                                                                                                        |
 | `inference`      | Sliding-window parameters, ensembling, and test-time augmentation. See [Inference settings](#inference-settings).                                                                                                                                                                                                                                    |
@@ -1296,9 +1298,10 @@ loading weights. If the input channels differ between source and target, the
 !!! note
 
     `--pretrained-config` is optional but recommended. When given, MIST uses
-    it to verify that the source and target architectures are compatible
-    before loading any weights. Without it, MIST warns, skips that check, and
-    loads whatever encoder weights match; it still raises an error if none do.
+    it to verify that the source and target architectures and
+    `network_spatial_order` are compatible before loading any weights. Without
+    it, MIST warns, skips that check, and loads whatever encoder weights match;
+    it still raises an error if none do.
 
 !!! tip
 
