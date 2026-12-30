@@ -1331,16 +1331,20 @@ mist_train --numpy /path/to/preprocessed/data \
 
 Both models were pretrained on single-channel `192 × 192 × 192` patches of
 z-score normalized volumes at their native resolution (no resampling; the median
-spacing of the pretraining data is 1 mm isotropic). Resampling to 1 mm isotropic
-and using a patch of at least 128 voxels per axis gives `resenc` the same six
-stages and kernel shapes as nnFoundationCNN, so the whole encoder transfers. A
-different patch size or spacing still works for `resenc`: each stage's parameter
-shapes do not depend on the patch size, so every stage the two networks share
-transfers exactly. A patch smaller than 128 voxels per axis has fewer than six
-stages, so the deepest pretrained stage is unused, and anisotropic spacing can
-change some kernels, which keep their random initialization. If you write a
-`--pretrained-config` for such a checkpoint, a patch size or spacing mismatch
-produces a warning rather than an error for `resenc`.
+spacing of the pretraining data is 1 mm isotropic) using nnU-Net's ZYX axis
+convention. Set `"network_spatial_order": "zyx"` under `model.params` in
+`config.json` so the network runs in the same spatial order as the pretrained
+weights (see [Internal spatial order](#internal-spatial-order)). Resampling to
+1 mm isotropic and using a patch of at least 128 voxels per axis gives `resenc`
+the same six stages and kernel shapes as nnFoundationCNN, so the whole encoder
+transfers. A different patch size or spacing still works for `resenc`: each
+stage's parameter shapes do not depend on the patch size, so every stage the
+two networks share transfers exactly. A patch smaller than 128 voxels per axis
+has fewer than six stages, so the deepest pretrained stage is unused, and
+anisotropic spacing can change some kernels, which keep their random
+initialization. If you write a `--pretrained-config` for such a checkpoint, a
+patch size or spacing mismatch produces a warning rather than an error for
+`resenc`.
 
 Likewise, [nnFoundationViT](https://huggingface.co/MIC-DKFZ/nnFoundationViT), a
 40-layer transformer encoder (PrimusX), loads in full into `primus-x`. Loading

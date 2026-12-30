@@ -118,3 +118,13 @@ def test_saved_config_reloads_training_and_inference(name, enabled, tmp_path):
 def test_invalid_boolean_is_rejected(name, invalid):
     with pytest.raises(ValueError, match="use_deep_supervision must be true or false"):
         build(config_for(name, use_deep_supervision=invalid))
+
+
+@pytest.mark.parametrize("name", ["primus-medium", "swinunetr-small"])
+def test_models_without_deep_supervision_accept_bool_and_reject_invalid(name):
+    config = config_for(name, use_deep_supervision=True)
+    if name.startswith("swinunetr"):
+        config["spatial_config"]["patch_size"] = [64, 64, 64]
+    assert build(config) is not None
+    with pytest.raises(ValueError, match="use_deep_supervision must be true or false"):
+        build(config_for(name, use_deep_supervision="false"))

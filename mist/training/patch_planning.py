@@ -86,6 +86,7 @@ def _count_activations(
     patch_size: Sequence[int],
     target_spacing: Sequence[float],
     device: str,
+    use_deep_supervision: bool = True,
 ) -> NetworkEstimate:
     """Run one forward pass and add up the activation layers' output sizes."""
     if device == "meta":
@@ -96,6 +97,7 @@ def _count_activations(
                 out_channels=out_channels,
                 patch_size=list(patch_size),
                 target_spacing=list(target_spacing),
+                use_deep_supervision=use_deep_supervision,
             )
     else:
         model = get_model_from_registry(
@@ -104,6 +106,7 @@ def _count_activations(
             out_channels=out_channels,
             patch_size=list(patch_size),
             target_spacing=list(target_spacing),
+            use_deep_supervision=use_deep_supervision,
         )
     model.train()
 
@@ -130,10 +133,17 @@ def _measure_on_cpu(
     in_channels: int,
     out_channels: int,
     target_spacing: tuple[float, ...],
+    use_deep_supervision: bool = True,
 ) -> NetworkEstimate:
     """Measure a network once on the CPU at a small patch."""
     return _count_activations(
-        architecture, in_channels, out_channels, _MEASURING_PATCH, target_spacing, "cpu"
+        architecture,
+        in_channels,
+        out_channels,
+        _MEASURING_PATCH,
+        target_spacing,
+        "cpu",
+        use_deep_supervision=use_deep_supervision,
     )
 
 
@@ -143,6 +153,7 @@ def estimate_network(
     out_channels: int,
     patch_size: Sequence[int],
     target_spacing: Sequence[float],
+    use_deep_supervision: bool = True,
 ) -> NetworkEstimate:
     """Estimate a network's size at a patch size, without using a GPU.
 
@@ -156,6 +167,7 @@ def estimate_network(
         out_channels: Number of output channels.
         patch_size: Patch size. Must be valid for the network.
         target_spacing: Target spacing.
+        use_deep_supervision: Whether deep supervision heads are enabled.
 
     Returns:
         The network's activations per sample and parameter count.
@@ -165,10 +177,22 @@ def estimate_network(
     """
     try:
         size = _count_activations(
-            architecture, in_channels, out_channels, patch_size, target_spacing, "meta"
+            architecture,
+            in_channels,
+            out_channels,
+            patch_size,
+            target_spacing,
+            "meta",
+            use_deep_supervision=use_deep_supervision,
         )
     except (NotImplementedError, RuntimeError):
-        measured = _measure_on_cpu(architecture, in_channels, out_channels, tuple(target_spacing))
+        measured = _measure_on_cpu(
+            architecture,
+            in_channels,
+            out_channels,
+            tuple(target_spacing),
+            use_deep_supervision=use_deep_supervision,
+        )
         scale = float(np.prod(patch_size)) / float(np.prod(_MEASURING_PATCH))
         size = NetworkEstimate(measured.activations * scale, measured.parameters)
 
@@ -329,6 +353,7 @@ def plan_patch_and_batch(
     num_gpus: int = 1,
     batch_size: int | None = None,
     budget_gb: float | None = None,
+    use_deep_supervision: bool = True,
 ) -> Plan:
     """Choose a patch size and batch size for a network and a GPU.
 
@@ -365,7 +390,12 @@ def plan_patch_and_batch(
         """Return the estimate, or None if the network can't use this patch."""
         try:
             return estimate_network(
-                architecture, in_channels, out_channels, patch_size, target_spacing
+                architecture,
+                in_channels,
+                out_channels,
+                patch_size,
+                target_spacing,
+                use_deep_supervision=use_deep_supervision,
             )
         except ValueError:
             return None
@@ -453,6 +483,7 @@ def plan_for_config(config: dict[str, Any], num_cases: int, num_gpus: int) -> Pl
     amp = training["amp"] if training["amp"] == hardware.FP16 else bool(training["amp"])
     memory = detect_gpu_memory_bytes()[0] or constants.DEFAULT_GPU_MEMORY_GB * _GIB
 
+    use_deep_supervision = params.get("use_deep_supervision", True)
     if not is_auto(spatial["patch_size"]):
         patch = [int(size) for size in spatial["patch_size"]]
         batch = batch_size or constants.MIN_BATCH_SIZE
@@ -462,6 +493,7 @@ def plan_for_config(config: dict[str, Any], num_cases: int, num_gpus: int) -> Pl
             params["out_channels"],
             patch,
             spatial["target_spacing"],
+            use_deep_supervision=use_deep_supervision,
         )
         return Plan(patch, batch, estimated_bytes(estimate, batch, amp))
 
@@ -477,6 +509,7 @@ def plan_for_config(config: dict[str, Any], num_cases: int, num_gpus: int) -> Pl
         num_gpus=num_gpus,
         batch_size=batch_size,
         budget_gb=memory_budget_gb(config),
+        use_deep_supervision=use_deep_supervision,
     )
 
 
@@ -503,12 +536,14 @@ def check_plan_fits(config: dict[str, Any], patch_was_set: bool = False) -> None
     spatial = config["spatial_config"]
     training = config["training"]
     try:
+        params = config["model"]["params"]
         estimate = estimate_network(
             architecture,
-            config["model"]["params"]["in_channels"],
-            config["model"]["params"]["out_channels"],
+            params["in_channels"],
+            params["out_channels"],
             spatial["patch_size"],
             spatial["target_spacing"],
+            use_deep_supervision=params.get("use_deep_supervision", True),
         )
     except Exception as error:  # pylint: disable=broad-except
         warnings.warn(f"Could not estimate GPU memory for this run: {error}", stacklevel=2)
@@ -557,12 +592,14 @@ def inference_batch_size(config: dict[str, Any], device: torch.device | str) -> 
 
     try:
         spatial = config["spatial_config"]
+        params = config["model"]["params"]
         estimate = estimate_network(
             config["model"]["architecture"],
-            config["model"]["params"]["in_channels"],
-            config["model"]["params"]["out_channels"],
+            params["in_channels"],
+            params["out_channels"],
             spatial["patch_size"],
             spatial["target_spacing"],
+            use_deep_supervision=params.get("use_deep_supervision", True),
         )
         total = torch.cuda.get_device_properties(device).total_memory
         available = total * constants.MEMORY_FRACTION - torch.cuda.memory_allocated(device)

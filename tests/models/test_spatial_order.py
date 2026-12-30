@@ -11,7 +11,7 @@ from mist.analyze_data.analyzer_utils import build_base_config
 from mist.loss_functions.deep_supervision_wrapper import DeepSupervisionLoss
 from mist.loss_functions.loss_registry import get_loss
 from mist.models.base_model import MISTModel
-from mist.models.model_loader import load_model_from_config
+from mist.models.model_loader import load_model_from_config, load_pretrained_encoder
 from mist.models.model_registry import get_model_from_registry, list_registered_models
 
 FAMILIES = [
@@ -39,7 +39,7 @@ def single_thread():
 def config_for(name, order="zyx"):
     # Noncubic patches expose a missing input or output transpose. Unequal
     # spacing also exercises the adaptive models' internal topology planning.
-    patch = [64, 64, 96] if name.startswith("swinunetr") else [32, 32, 16]
+    patch = [64, 96, 32] if name.startswith("swinunetr") else [32, 48, 16]
     return {
         "model": {
             "architecture": name,
@@ -49,7 +49,7 @@ def config_for(name, order="zyx"):
                 "network_spatial_order": order,
             },
         },
-        "spatial_config": {"patch_size": patch, "target_spacing": [1.0, 1.0, 3.0]},
+        "spatial_config": {"patch_size": patch, "target_spacing": [1.0, 1.5, 3.0]},
     }
 
 
@@ -92,6 +92,12 @@ def test_every_builtin_supports_order_without_changing_state_keys(name, monkeypa
     # large weights. Real forward/backward checks below cover every family.
     # Primus and MONAI materialize a short stochastic-depth schedule as a
     # Python list during construction, so keep that schedule on the CPU.
+    # Prime PyTorch's DeviceContext constructor set before patching linspace;
+    # otherwise the lru_cache would record cpu_linspace instead of the real
+    # torch.linspace and break later `with torch.device("meta")` tests.
+    with torch.device("meta"):
+        torch.empty(0)
+
     linspace = torch.linspace
 
     def cpu_linspace(*args, **kwargs):
@@ -215,3 +221,54 @@ def test_spatial_conversion_compiles_for_training_and_inference():
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
     model.eval()
     assert_output_equal(compiled(image), model(image))
+
+
+def test_non_mist_model_cannot_use_zyx(monkeypatch):
+    from mist.models.model_registry import MODEL_REGISTRY
+
+    class PlainModule(nn.Module):
+        def forward(self, x):
+            return x
+
+    monkeypatch.setitem(MODEL_REGISTRY, "plain-module-test", lambda **kwargs: PlainModule())
+    assert isinstance(build(config_for("plain-module-test", "xyz")), PlainModule)
+    with pytest.raises(ValueError, match="inherit MISTModel"):
+        build(config_for("plain-module-test", "zyx"))
+
+
+@pytest.mark.parametrize(
+    "bad_spatial", ["auto", 32, [32, 32], {1, 2, 3}, {"x": 32, "y": 32, "z": 32}]
+)
+def test_invalid_spatial_values_under_zyx_raise_value_error(bad_spatial):
+    config = config_for("resenc-pocket", "zyx")
+    config["spatial_config"]["patch_size"] = bad_spatial
+    with pytest.raises(ValueError, match="three XYZ values"):
+        build(config)
+
+
+def test_zyx_patch_size_error_mentions_xyz_config():
+    config = config_for("primus-medium", "zyx")
+    config["spatial_config"]["patch_size"] = [32, 32, 30]
+    with pytest.raises(ValueError, match=r"XYZ \[32, 32, 30\]"):
+        build(config)
+
+
+def test_primus_zyx_adapts_cubic_pretrained_pos_embed(tmp_path):
+    source = build(
+        {
+            "model": {
+                "architecture": "primusv2-small",
+                "params": {"in_channels": 1, "out_channels": 2, "network_spatial_order": "zyx"},
+            },
+            "spatial_config": {"patch_size": [32, 32, 32], "target_spacing": [1.0, 1.0, 1.0]},
+        }
+    )
+    weights_path = tmp_path / "primus_zyx.pt"
+    torch.save(source.get_encoder_state_dict(), weights_path)
+
+    target = build(config_for("primusv2-small", "zyx"))
+    assert target.grid_shape == (2, 6, 4)  # ZYX of [32, 48, 16] // 8
+    loaded, summary = load_pretrained_encoder(target, str(weights_path))
+    assert not summary["skipped"]
+    assert "eva.pos_embed" in summary["loaded"]
+    assert loaded.eva.pos_embed.shape[1] == 2 * 6 * 4
