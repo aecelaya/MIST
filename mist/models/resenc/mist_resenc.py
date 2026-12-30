@@ -114,7 +114,7 @@ class ResEncUNet(MISTModel):
         """Return encoder weights: stem and residual stages."""
         return OrderedDict({k: v for k, v in self.state_dict().items() if k.startswith("encoder.")})
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict:
         """Forward pass for the Residual Encoder UNet.
 
         Returns:

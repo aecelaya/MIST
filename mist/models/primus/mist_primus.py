@@ -132,7 +132,7 @@ class Primus(MISTModel):
         )
         return state_dict
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict:
         """Forward pass for Primus.
 
         Returns:

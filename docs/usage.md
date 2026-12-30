@@ -240,6 +240,13 @@ config says. This command has the following arguments:
   patch size (see
   [Patch and batch size selection](advanced_topics.md#patch-and-batch-size-selection)).
 
+Two additional model options are configured under `model.params` in
+`config.json` (not CLI flags): `use_deep_supervision` (`true` by default on
+supported architectures) and `network_spatial_order` (`"xyz"` by default, or
+`"zyx"` for checkpoints trained with nnU-Net's ZYX convention, such as
+nnFoundation). See [Internal spatial order](advanced_topics.md#internal-spatial-order)
+and [Deep supervision](advanced_topics.md#deep-supervision).
+
 **Loss function:**
 
 - `--loss`: Loss function for training. _(default: `dice_ce`)_

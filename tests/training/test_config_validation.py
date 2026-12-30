@@ -170,3 +170,45 @@ def test_the_config_is_not_changed(config):
     before = copy.deepcopy(config)
     find_config_problems(config)
     assert config == before
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("use_deep_supervision", "false", "should be true or false"),
+        ("use_deep_supervision", 0, "should be true or false"),
+        ("network_spatial_order", "ZYX", 'should be "xyz" or "zyx"'),
+        ("network_spatial_order", True, 'should be "xyz" or "zyx"'),
+    ],
+)
+def test_invalid_model_param_values_are_found(config, key, value, expected):
+    """Invalid types/values for known model.params keys are reported."""
+    config["model"]["params"][key] = value
+    problems = find_config_problems(config)
+    assert len(problems) == 1
+    assert f"'model.params.{key}'" in problems[0]
+    assert expected in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("typo", "suggestion"),
+    [
+        ("deep_supervision", "model.params.use_deep_supervision"),
+        ("spatial_order", "model.params.network_spatial_order"),
+    ],
+)
+def test_misspelled_model_param_keys_suggest_the_right_one(config, typo, suggestion):
+    """Close typos of known model.params keys produce a helpful suggestion."""
+    config["model"]["params"][typo] = False
+    problems = find_config_problems(config)
+    assert len(problems) == 1
+    assert f"'model.params.{typo}'" in problems[0]
+    assert f"'{suggestion}'" in problems[0]
+
+
+def test_extra_model_params_like_kernel_size_are_accepted(config):
+    """Legitimate model-specific keys remain allowed in model.params."""
+    config["model"]["params"]["kernel_size"] = 5
+    config["model"]["params"]["network_spatial_order"] = "zyx"
+    config["model"]["params"]["use_deep_supervision"] = False
+    assert find_config_problems(config) == []
