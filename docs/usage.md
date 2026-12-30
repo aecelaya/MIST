@@ -244,7 +244,8 @@ config says. This command has the following arguments:
 
 - `--loss`: Loss function for training. _(default: `dice_ce`)_
 - `--composite-loss-weighting`: Weighting schedule for composite losses:
-  `constant`, `linear`, or `cosine`. _(default: none)_
+  `constant`, `linear`, or `cosine`. Resets the schedule's parameters in
+  `config.json` to their defaults. _(default: none)_
 
 Starting with MIST 3.1.1, new `mist_analyze` configs exclude background
 from the Dice component of Dice+CE. Control this in
