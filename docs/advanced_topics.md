@@ -336,6 +336,28 @@ and _fixed_ topology:
 
 ## Network architectures
 
+Models that support deep supervision enable it by default. To train using only
+the full-resolution prediction, set `model.params.use_deep_supervision` to
+`false` in `config.json`:
+
+```json
+"model": {
+  "architecture": "resenc",
+  "params": {
+    "in_channels": 1,
+    "out_channels": 5,
+    "use_deep_supervision": false
+  }
+}
+```
+
+This option applies to all nnU-Net, ResEnc, MedNeXt, FMG-Net, and W-Net variants,
+including pocket models and aliases. Omitting the option is equivalent to
+`true`. Use JSON booleans, not strings. Models without deep supervision, such
+as Primus and SwinUNETR, retain their existing behavior. Keep the saved model
+config with its weights for inference and resume; changing the option can
+change auxiliary head state-dict keys in some architectures.
+
 All MIST models are **3D-only**. For highly anisotropic data (e.g., thick-slice
 CT), MIST uses a thin patch along the coarse axis (e.g., `256 256 5`) rather than
 a 2D patch; planning chooses this automatically.
@@ -495,7 +517,8 @@ exposed as a CLI flag. For example, to use a kernel size of 5 with MedNeXt base:
 FMG-Net and W-Net are **multigrid architectures** where representational
 capacity comes from the network topology rather than channel widening. Both
 always use the **pocket paradigm** (constant 32 filters at every depth level)
-and always have residual blocks and deep supervision enabled.
+and always have residual blocks. Deep supervision is enabled by default and
+can be disabled with `model.params.use_deep_supervision`.
 
 The two variants differ in their traversal schedule:
 

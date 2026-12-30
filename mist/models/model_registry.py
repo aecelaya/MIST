@@ -10,6 +10,14 @@ MODEL_REGISTRY: dict[str, Callable] = {}
 _ARCHITECTURE_ALIASES = {"nnunet": "nnunet-res", "nnunet-pocket": "nnunet-res-pocket"}
 
 
+def get_deep_supervision(model_params: dict) -> bool:
+    """Read the optional model flag, preserving deep supervision by default."""
+    enabled = model_params.get("use_deep_supervision", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("model.params.use_deep_supervision must be true or false.")
+    return enabled
+
+
 def canonical_architecture(name: str) -> str:
     """Return the name to use when comparing architectures.
 
