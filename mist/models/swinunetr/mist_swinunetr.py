@@ -77,7 +77,7 @@ class MistSwinUNETR(MISTModel):
             {k: v for k, v in self.state_dict().items() if k.startswith("model.swinViT.")}
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict[str, Any]:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict[str, Any]:
         """Forward pass.
 
         Args:

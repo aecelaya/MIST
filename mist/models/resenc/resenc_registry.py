@@ -1,7 +1,7 @@
 """Factory method to create the Residual Encoder UNet (ResEnc)."""
 
 # MIST imports.
-from mist.models.model_registry import register_model
+from mist.models.model_registry import get_deep_supervision, register_model
 from mist.models.resenc.mist_resenc import ResEncUNet
 
 
@@ -26,7 +26,7 @@ def _create_resenc_base(use_pocket_model: bool, **kwargs) -> ResEncUNet:
         out_channels=kwargs["out_channels"],
         patch_size=kwargs["patch_size"],
         target_spacing=kwargs["target_spacing"],
-        use_deep_supervision=True,
+        use_deep_supervision=get_deep_supervision(kwargs),
         use_pocket_model=use_pocket_model,
     )
 

@@ -31,25 +31,36 @@ def training_summary_rows(
         Ordered list of (label, value) rows.
     """
     training = config["training"]
+    model_params = config["model"].get("params") or {}
     num_gpus = max(1, world_size)
     per_gpu = training["batch_size_per_gpu"]
     global_batch = per_gpu * num_gpus
     patch_size = " × ".join(str(dim) for dim in config["spatial_config"]["patch_size"])
     compile_requested = training.get("compile", False)
-    return [
+    rows: list[tuple[str, str]] = [
         ("Model", str(config["model"]["architecture"])),
         ("Parameters", _format_parameter_count(num_params)),
-        ("AMP", _precision_name(training["amp"])),
-        (
-            "torch.compile",
-            "on" if hardware.resolve_compile(compile_requested) else "off",
-        ),
-        ("GPUs", str(num_gpus)),
-        ("Global batch size", f"{global_batch} ({per_gpu}/GPU × {num_gpus})"),
-        ("Patch size", patch_size),
-        ("Epochs", str(training["epochs"])),
-        ("Saved model", _saved_model_description(training)),
     ]
+    spatial_order = model_params.get("network_spatial_order", "xyz")
+    if spatial_order != "xyz":
+        rows.append(("Spatial order", str(spatial_order)))
+    if model_params.get("use_deep_supervision") is False:
+        rows.append(("Deep supervision", "off"))
+    rows.extend(
+        [
+            ("AMP", _precision_name(training["amp"])),
+            (
+                "torch.compile",
+                "on" if hardware.resolve_compile(compile_requested) else "off",
+            ),
+            ("GPUs", str(num_gpus)),
+            ("Global batch size", f"{global_batch} ({per_gpu}/GPU × {num_gpus})"),
+            ("Patch size", patch_size),
+            ("Epochs", str(training["epochs"])),
+            ("Saved model", _saved_model_description(training)),
+        ]
+    )
+    return rows
 
 
 def _precision_name(amp: bool | str) -> str:

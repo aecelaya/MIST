@@ -45,6 +45,7 @@ _TRANSFORMS = (
 # A string here would count as true, even "false".
 _BOOLEANS = frozenset(
     {
+        "model.params.use_deep_supervision",
         "preprocessing.zarr.shards",
         "training.hardware.zarr.local_cache",
         "preprocessing.skip",
@@ -97,6 +98,10 @@ def _value_problem(path: str, value: Any) -> str | None:
     """Describe what's wrong with a setting's value, if anything."""
     if path in _BOOLEANS and not isinstance(value, bool):
         return f"'{path}' should be true or false, but is {value!r}."
+    if path == "model.params.network_spatial_order" and (
+        not isinstance(value, str) or value not in ("xyz", "zyx")
+    ):
+        return f'\'{path}\' should be "xyz" or "zyx", but is {value!r}.'
     if path == "training.amp" and not (isinstance(value, bool) or value in ("auto", "fp16")):
         return f'\'{path}\' should be true, false, "auto", or "fp16", but is {value!r}.'
     if path == "training.hardware.num_cpu_workers" and value == "auto":
@@ -124,6 +129,25 @@ def _check_section(
     """Add the problems in one section of the config, and in those inside it."""
     for key, value in section.items():
         path = f"{prefix}{key}"
+        if path == "model.params":
+            if not isinstance(value, dict):
+                problems.append(f"'{path}' should be a section, but is {value!r}.")
+                continue
+            known = schema[key]
+            for param_key, param_value in value.items():
+                param_path = f"{path}.{param_key}"
+                if param_key in known:
+                    problem = _value_problem(param_path, param_value)
+                    if problem:
+                        problems.append(problem)
+                else:
+                    close = difflib.get_close_matches(param_key, known, n=1)
+                    if close:
+                        problems.append(
+                            f"MIST doesn't use '{param_path}', so it has no effect. "
+                            f"Did you mean '{path}.{close[0]}'?"
+                        )
+            continue
         if path in _FREE_FORM_SECTIONS or path in _LEGACY_KEYS:
             continue
 

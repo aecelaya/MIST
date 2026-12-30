@@ -109,6 +109,18 @@ def test_training_summary_rows_order_is_stable():
     ]
 
 
+def test_training_summary_rows_shows_non_default_model_params():
+    """Non-default spatial order and disabled deep supervision are shown."""
+    config = _summary_config()
+    config["model"]["params"] = {
+        "network_spatial_order": "zyx",
+        "use_deep_supervision": False,
+    }
+    values = dict(tu.training_summary_rows(config, 1000, world_size=1))
+    assert values["Spatial order"] == "zyx"
+    assert values["Deep supervision"] == "off"
+
+
 def test_running_mean_initial_state():
     """Test that RunningMean initializes correctly."""
     rm = tu.RunningMean()
