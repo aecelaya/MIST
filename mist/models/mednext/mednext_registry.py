@@ -2,7 +2,7 @@
 
 # MIST imports.
 from mist.models.mednext.mist_mednext import MedNeXt
-from mist.models.model_registry import register_model
+from mist.models.model_registry import get_deep_supervision, register_model
 
 
 def create_mednext(variant: str, **kwargs) -> MedNeXt:
@@ -32,7 +32,7 @@ def create_mednext(variant: str, **kwargs) -> MedNeXt:
         # over nnUNet. Defaults to 3 for memory efficiency; set to 5 or 7 for
         # higher-capacity configurations on well-resourced hardware.
         "kernel_size": kwargs.get("kernel_size", 3),
-        "use_deep_supervision": True,
+        "use_deep_supervision": get_deep_supervision(kwargs),
         "use_residual_blocks": True,
         "norm_type": "group",
         "global_resp_norm": False,

@@ -381,7 +381,7 @@ class MGNet(MISTModel):
             if module.bias is not None:
                 nn.init.constant_(module.bias, 0.0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict[str, Any]:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict[str, Any]:
         """Executes the grid traversal.
 
         Flow:

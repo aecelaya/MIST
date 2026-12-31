@@ -771,3 +771,44 @@ def test_validate_encoder_compatibility_resenc_pocket_and_resenc_differ():
             {"model": {"architecture": "resenc"}, **config},
             {"model": {"architecture": "resenc-pocket"}, **config},
         )
+
+
+def test_validate_encoder_compatibility_spatial_order_mismatch_raises():
+    """Differing network_spatial_order raises ValueError even for cubic configs."""
+    config = {"spatial_config": {"patch_size": [96, 96, 96], "target_spacing": [1, 1, 1]}}
+    source = {
+        "model": {"architecture": "resenc", "params": {"network_spatial_order": "zyx"}},
+        **config,
+    }
+    target = {
+        "model": {"architecture": "resenc", "params": {"network_spatial_order": "xyz"}},
+        **config,
+    }
+    with pytest.raises(ValueError, match="network_spatial_order mismatch"):
+        validate_encoder_compatibility(source, target)
+
+
+def test_validate_encoder_compatibility_spatial_order_mismatch_force_warns():
+    """force=True downgrades network_spatial_order mismatch to a warning."""
+    config = {"spatial_config": {"patch_size": [96, 96, 96], "target_spacing": [1, 1, 1]}}
+    source = {
+        "model": {"architecture": "mednext-small", "params": {"network_spatial_order": "zyx"}},
+        **config,
+    }
+    target = {"model": {"architecture": "mednext-small"}, **config}
+    with pytest.warns(UserWarning, match="network_spatial_order mismatch"):
+        validate_encoder_compatibility(source, target, force=True)
+
+
+def test_validate_encoder_compatibility_matching_zyx_order_passes():
+    """Matching network_spatial_order passes validation."""
+    config = {"spatial_config": {"patch_size": [96, 96, 64], "target_spacing": [1, 1, 3]}}
+    source = {
+        "model": {"architecture": "resenc", "params": {"network_spatial_order": "zyx"}},
+        **config,
+    }
+    target = {
+        "model": {"architecture": "resenc", "params": {"network_spatial_order": "zyx"}},
+        **config,
+    }
+    validate_encoder_compatibility(source, target)

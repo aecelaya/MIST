@@ -208,7 +208,7 @@ class MedNeXt(MISTModel):
             {k: v for k, v in self.state_dict().items() if k.startswith(encoder_prefixes)}
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor | dict:
+    def forward_network(self, x: torch.Tensor) -> torch.Tensor | dict:
         """Forward pass of the MedNeXt model.
 
         Args:
